@@ -15,7 +15,8 @@ comment, is readable by anyone.
 - Workers may edit: `src/my_car_cli/`, `tests/`, `BUGS.md`, `README.md`.
 - Workers must not edit: kit-managed files (`.agent-workflow.conf`,
   `.githooks/`, `scripts/`, `docs/agent-workflow.md`, `docs/review-rubric.md`,
-  `.github/`), or `uv.lock` unless the brief asks for a dependency change.
+  `.github/`), or `pyproject.toml` and `uv.lock` unless the brief asks for a
+  dependency change.
 
 ## Acceptance gates
 
@@ -24,9 +25,10 @@ uv run pytest
 ./scripts/test-workflow.sh
 ```
 
-There is no app-level gate an agent can run: `my-car login` and `my-car status`
-need the owner's real Mercedes account. Agents never run them; the owner checks
-live behaviour by hand.
+There is no app-level gate an agent can run. Every `my-car` command (`login`,
+`status`, `config`, `logout`) reads or changes the owner's real account data in
+`~/.my-car-cli/`. Agents never run them; the owner checks live behaviour by
+hand.
 
 ## Commits
 
@@ -39,8 +41,9 @@ None. The CLI is installed locally from the checkout.
 
 ## Local traps
 
-- `~/.my-car-cli/` holds the owner's real token, config (VIN) and cache. Never
-  read, print, copy or commit anything from it.
+- `~/.my-car-cli/` holds the owner's real token, config (VIN), cache and
+  browser profile (live session cookies). Never read, print, copy, delete or
+  commit anything from it.
 - HAR captures contain live session tokens and stay out of the repository
   (`*.har` is ignored). Never paste values from one into code, tests, issues or
   comments; use synthetic placeholders such as `<callback-uuid>`.
