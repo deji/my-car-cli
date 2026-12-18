@@ -1,0 +1,185 @@
+#!/bin/sh
+# .githooks/pre-commit — refuse forbidden files, oversized blobs, conflict
+# markers, and leaked secret / PII material in the staged change.
+#
+# Extra pathspec excludes come from PRE_COMMIT_EXTRA_EXCLUDES in
+# `.agent-workflow.conf` (space separated, relative to the repository root).
+# That file is data only and is never sourced.
+set -e
+
+CONF_CACHE=""
+
+conf_path() {
+  if [ -z "$CONF_CACHE" ]; then
+    _conf_root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+    if [ -z "$_conf_root" ]; then
+      _conf_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd || true)
+    fi
+    if [ -n "$_conf_root" ]; then
+      CONF_CACHE="$_conf_root/.agent-workflow.conf"
+    else
+      CONF_CACHE="/nonexistent/.agent-workflow.conf"
+    fi
+  fi
+  printf '%s' "$CONF_CACHE"
+}
+
+conf_get() {
+  _conf_key=$1
+  _conf_default=${2:-}
+  _conf_file=$(conf_path)
+  if [ ! -f "$_conf_file" ]; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  if ! grep -Eq "^[[:space:]]*${_conf_key}[[:space:]]*=" "$_conf_file"; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  _conf_value=$(sed -n "s/^[[:space:]]*${_conf_key}[[:space:]]*=[[:space:]]*//p" "$_conf_file" | tail -n 1)
+  case "$_conf_value" in
+    \"*\")
+      _conf_value=${_conf_value#\"}
+      _conf_value=${_conf_value%\"}
+      ;;
+    \'*\')
+      _conf_value=${_conf_value#\'}
+      _conf_value=${_conf_value%\'}
+      ;;
+  esac
+  printf '%s' "$_conf_value"
+}
+
+# Repository-owned checks (lint, format, fast tests): every executable file
+# in .githooks/pre-commit.d/, in name order, run from the repository root.
+# The kit never writes into that folder; a non-zero exit refuses the commit.
+# They run for any staged change, including delete-only commits.
+run_repo_checks() {
+  ext_root=$(git rev-parse --show-toplevel)
+  ext_dir="$ext_root/.githooks/pre-commit.d"
+  [ -d "$ext_dir" ] || return 0
+  # Globbing is off for the kit's checks (set -f); this loop needs it.
+  set +f
+  for ext in "$ext_dir"/*; do
+    if [ ! -f "$ext" ] || [ ! -x "$ext" ]; then
+      continue
+    fi
+    if ! (cd "$ext_root" && "$ext"); then
+      echo "pre-commit: .githooks/pre-commit.d/$(basename "$ext") refused the commit." >&2
+      exit 1
+    fi
+  done
+  set -f
+}
+
+# 1. Block forbidden secret, keystore, binary, capture, or local config files at
+#    ANY directory depth (handles spaces & case-insensitivity).
+staged_list=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$staged_list" ]; then
+  # Nothing added or changed. A delete-only commit still gets the repo checks.
+  if [ -n "$(git diff --cached --name-only)" ]; then
+    run_repo_checks
+  fi
+  exit 0
+fi
+
+MAX_FILE_BYTES=$(conf_get MAX_FILE_BYTES "5242880")
+case "$MAX_FILE_BYTES" in
+  ''|*[!0-9]*)
+    echo "pre-commit: invalid MAX_FILE_BYTES in .agent-workflow.conf: $MAX_FILE_BYTES" >&2
+    exit 1
+    ;;
+esac
+if [ "$MAX_FILE_BYTES" -le 0 ]; then
+  echo "pre-commit: invalid MAX_FILE_BYTES in .agent-workflow.conf: $MAX_FILE_BYTES" >&2
+  exit 1
+fi
+
+while IFS= read -r f; do
+  if [ -z "$f" ]; then
+    continue
+  fi
+  base=$(basename "$f")
+  lower_base=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+  case "$lower_base" in
+    *.har|*.token|*.jks|*.keystore|*.p12|*.pfx|*.pem|*.key|*.ovpn|*.db|*.sqlite|*.sqlite3|*.apk|*.aab|*.ap_|*.dex|*.hprof|id_rsa|id_rsa.*|id_ed25519|id_ed25519.*|auth.json|google-services.json|local.properties|keystore.properties|signing.properties|*.local.yaml|*.local.yml|*.local.json|.ds_store|thumbs.db|.env|.env.*)
+      if [ "$lower_base" != ".env.example" ]; then
+        echo "pre-commit: refusing to commit forbidden secret, binary, or local config file: $f" >&2
+        exit 1
+      fi
+      ;;
+  esac
+
+  # 2. Block oversized files (> MAX_FILE_BYTES) from bloating public git history
+  #    (fail-closed if cat-file fails).
+  if ! size=$(git cat-file -s ":$f" 2>/dev/null); then
+    echo "pre-commit: unable to inspect staged blob size for: $f" >&2
+    exit 1
+  fi
+  if [ "$size" -gt "$MAX_FILE_BYTES" ]; then
+    echo "pre-commit: refusing to commit file larger than $MAX_FILE_BYTES bytes ($size bytes): $f" >&2
+    exit 1
+  fi
+done <<STAGED
+$staged_list
+STAGED
+
+# 3. Block unresolved Git merge conflict markers in all staged additions
+#    (including lines starting with ++).
+all_added_lines=$(git diff --cached -U0 | grep -v '^+++' | grep '^+' || true)
+if [ -n "$all_added_lines" ]; then
+  if printf '%s\n' "$all_added_lines" | grep -Eq '^\+(<{7} |={7}$|>{7} )'; then
+    echo "pre-commit: detected unresolved Git merge conflict markers in staged changes." >&2
+    exit 1
+  fi
+fi
+
+# 4. Scan staged diff additions (excluding the hook definitions, the repo's
+#    agent-skill directory, and any PRE_COMMIT_EXTRA_EXCLUDES entry) for leaked
+#    secrets, private keys, personal paths, and real emails.
+set -- . ':!.githooks/*' ':!.agents/*'
+extra_excludes=$(conf_get PRE_COMMIT_EXTRA_EXCLUDES "")
+# A pathspec in PRE_COMMIT_EXTRA_EXCLUDES is data, not a glob to expand here.
+set -f
+for spec in $extra_excludes; do
+  case "$spec" in
+    ':!'*) ;;
+    *) spec=":!$spec" ;;
+  esac
+  set -- "$@" "$spec"
+done
+
+added_lines=$(git diff --cached -U0 -- "$@" | grep -v '^+++' | grep '^+' || true)
+if [ -n "$added_lines" ]; then
+  # 4a. PEM private keys, JWTs, API keys, GitHub/GitLab/Slack/AWS tokens, or
+  #     local home paths (/Users/... or /home/...).
+  if printf '%s\n' "$added_lines" | grep -Eq '(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9_-]{20,}|/Users/[a-zA-Z0-9][a-zA-Z0-9._-]*|/home/[a-zA-Z0-9][a-zA-Z0-9._-]*)'; then
+    echo "pre-commit: detected potential secret, private key, token, or private local home path (/Users/... or /home/...) in staged changes." >&2
+    exit 1
+  fi
+
+  # 4b. Non-synthetic email addresses (only exact @example.com/.org/.net/.test/
+  #     .invalid, *@bots.invalid, noreply@github.com, noreply@anthropic.com, and
+  #     *@users.noreply.github.com are permitted).
+  emails=$(printf '%s\n' "$added_lines" | sed 's/^+//' | grep -Eo '[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z][A-Za-z0-9.-]*\.[A-Za-z]{2,}' || true)
+  if [ -n "$emails" ]; then
+    for em in $emails; do
+      case "$em" in
+        this@*|return@*|continue@*|break@*|super@*)
+          continue
+          ;;
+      esac
+      lower_em=$(printf '%s' "$em" | tr '[:upper:]' '[:lower:]')
+      case "$lower_em" in
+        *@example.com|*@example.org|*@example.net|*@example.test|*@example.invalid|*@bots.invalid|noreply@github.com|noreply@anthropic.com|*@users.noreply.github.com|git@github.com|git@gitlab.com|git@bitbucket.org|git@codeberg.org|git@sr.ht)
+          ;;
+        *)
+          echo "pre-commit: detected non-synthetic email address in staged changes: $em" >&2
+          exit 1
+          ;;
+      esac
+    done
+  fi
+fi
+
+run_repo_checks

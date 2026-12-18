@@ -1,0 +1,340 @@
+#!/bin/sh
+# .githooks/pre-push — audit every commit being pushed, run the pre-commit
+# gates, then run the repository's own .githooks/pre-push.d/* checks. Extra
+# pathspec excludes come from PRE_COMMIT_EXTRA_EXCLUDES in
+# `.agent-workflow.conf`; that file is data only and is never sourced.
+set -e
+
+REPO_ROOT=$(git rev-parse --show-toplevel)
+cd "$REPO_ROOT"
+
+CONF_CACHE=""
+
+conf_path() {
+  if [ -z "$CONF_CACHE" ]; then
+    CONF_CACHE="$REPO_ROOT/.agent-workflow.conf"
+  fi
+  printf '%s' "$CONF_CACHE"
+}
+
+conf_get() {
+  _conf_key=$1
+  _conf_default=${2:-}
+  _conf_file=$(conf_path)
+  if [ ! -f "$_conf_file" ]; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  if ! grep -Eq "^[[:space:]]*${_conf_key}[[:space:]]*=" "$_conf_file"; then
+    printf '%s' "$_conf_default"
+    return 0
+  fi
+  _conf_value=$(sed -n "s/^[[:space:]]*${_conf_key}[[:space:]]*=[[:space:]]*//p" "$_conf_file" | tail -n 1)
+  case "$_conf_value" in
+    \"*\")
+      _conf_value=${_conf_value#\"}
+      _conf_value=${_conf_value%\"}
+      ;;
+    \'*\')
+      _conf_value=${_conf_value#\'}
+      _conf_value=${_conf_value%\'}
+      ;;
+  esac
+  printf '%s' "$_conf_value"
+}
+
+REMOTE_NAME=${1:-}
+PUSH_URL=${2:-}
+MAX_FILE_BYTES=$(conf_get MAX_FILE_BYTES "5242880")
+case "$MAX_FILE_BYTES" in
+  ''|*[!0-9]*)
+    echo "pre-push: invalid MAX_FILE_BYTES in .agent-workflow.conf: $MAX_FILE_BYTES" >&2
+    exit 1
+    ;;
+esac
+if [ "$MAX_FILE_BYTES" -le 0 ]; then
+  echo "pre-push: invalid MAX_FILE_BYTES in .agent-workflow.conf: $MAX_FILE_BYTES" >&2
+  exit 1
+fi
+# Quote a value for the shell command a refusal message suggests.
+sh_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# git's null oid: all zeros, 40 digits for SHA-1 and 64 for SHA-256.
+is_zero_oid() {
+  case "$1" in
+    ''|*[!0]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# Pathspec excludes shared by the commit-range secret scan.
+PUSH_EXCLUDES=". :!.githooks/* :!.agents/*"
+extra_excludes=$(conf_get PRE_COMMIT_EXTRA_EXCLUDES "")
+# A pathspec in PRE_COMMIT_EXTRA_EXCLUDES is data, not a glob to expand here.
+set -f
+for spec in $extra_excludes; do
+  case "$spec" in
+    ':!'*) ;;
+    *) spec=":!$spec" ;;
+  esac
+  PUSH_EXCLUDES="$PUSH_EXCLUDES $spec"
+done
+
+check_range() {
+  range_label="$*"
+  # Fail closed: a range git cannot list must refuse the push, never become an
+  # empty range that checks nothing.
+  if ! commits=$(git rev-list "$@"); then
+    echo "pre-push: cannot list the commits being pushed ($range_label)." >&2
+    exit 1
+  fi
+  if [ -z "$commits" ]; then
+    return 0
+  fi
+
+  # 1. Inspect every file added or modified in the pushed commits for forbidden
+  #    filenames/extensions and blobs exceeding MAX_FILE_BYTES. Checking each
+  #    unpublished commit avoids blocking pushes on pre-existing remote assets
+  #    while still catching forbidden files added and deleted within one push.
+  while IFS= read -r commit_oid; do
+    if [ -z "$commit_oid" ]; then
+      continue
+    fi
+    changed_files=$(git -c core.quotePath=false diff-tree --no-commit-id --name-only -r --root -c --diff-filter=ACMR "$commit_oid")
+    while IFS= read -r filepath; do
+      if [ -z "$filepath" ]; then
+        continue
+      fi
+      base=$(basename "$filepath")
+      lower_base=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+
+      case "$lower_base" in
+        *.har|*.token|*.jks|*.keystore|*.p12|*.pfx|*.pem|*.key|*.ovpn|*.db|*.sqlite|*.sqlite3|*.apk|*.aab|*.ap_|*.dex|*.hprof|id_rsa|id_rsa.*|id_ed25519|id_ed25519.*|auth.json|google-services.json|local.properties|keystore.properties|signing.properties|*.local.yaml|*.local.yml|*.local.json|.ds_store|thumbs.db|.env|.env.*)
+          if [ "$lower_base" != ".env.example" ]; then
+            echo "pre-push: refusing to push forbidden file in commit $commit_oid: $filepath" >&2
+            exit 1
+          fi
+          ;;
+      esac
+
+      entry=$(git --literal-pathspecs -c core.quotePath=false ls-tree -l "$commit_oid" -- "$filepath" 2>/dev/null | head -n 1 || true)
+      if [ -z "$entry" ]; then
+        echo "pre-push: unable to inspect blob size in commit $commit_oid: $filepath" >&2
+        exit 1
+      fi
+      meta=$(printf '%s' "$entry" | cut -f1)
+      size=$(printf '%s' "$meta" | awk '{print $4}')
+      if [ "$size" != "-" ] && [ "$size" -gt "$MAX_FILE_BYTES" ]; then
+        echo "pre-push: refusing to push blob larger than $MAX_FILE_BYTES bytes ($size bytes) in commit $commit_oid: $filepath" >&2
+        exit 1
+      fi
+    done <<FILES
+$changed_files
+FILES
+  done <<COMMITS
+$commits
+COMMITS
+
+  # 2. Scan commit diffs in range for conflict markers, secrets, private keys,
+  #    tokens, personal paths, and real emails.
+  if ! range_log=$(git log -p -c -U0 "$@" -- $PUSH_EXCLUDES); then
+    echo "pre-push: cannot read the diffs being pushed ($range_label)." >&2
+    exit 1
+  fi
+  diff_lines=$(printf '%s\n' "$range_log" | grep -v '^+++' | grep '^+' || true)
+  if [ -n "$diff_lines" ]; then
+    if printf '%s\n' "$diff_lines" | grep -Eq '^\+(<{7} |={7}$|>{7} )'; then
+      echo "pre-push: detected unresolved Git merge conflict markers in commits ($range_label)." >&2
+      exit 1
+    fi
+    if printf '%s\n' "$diff_lines" | grep -Eq '(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9_-]{20,}|/Users/[a-zA-Z0-9][a-zA-Z0-9._-]*|/home/[a-zA-Z0-9][a-zA-Z0-9._-]*)'; then
+      echo "pre-push: detected potential secret, private key, token, or private local home path in commits ($range_label)." >&2
+      exit 1
+    fi
+    emails=$(printf '%s\n' "$diff_lines" | sed 's/^+//' | grep -Eo '[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z][A-Za-z0-9.-]*\.[A-Za-z]{2,}' || true)
+    if [ -n "$emails" ]; then
+      for em in $emails; do
+        case "$em" in
+          this@*|return@*|continue@*|break@*|super@*)
+            continue
+            ;;
+        esac
+        lower_em=$(printf '%s' "$em" | tr '[:upper:]' '[:lower:]')
+        case "$lower_em" in
+          *@example.com|*@example.org|*@example.net|*@example.test|*@example.invalid|*@bots.invalid|noreply@github.com|noreply@anthropic.com|*@users.noreply.github.com|git@github.com|git@gitlab.com|git@bitbucket.org|git@codeberg.org|git@sr.ht)
+            ;;
+          *)
+            echo "pre-push: detected non-synthetic email address in commits ($range_label): $em" >&2
+            exit 1
+            ;;
+        esac
+      done
+    fi
+  fi
+
+  # 3. Scan commit messages in range. Issue refs and attribution are audit
+  #    checks on the message itself, not gates for an existing commit.
+  if ! commit_msgs=$(git log --format=%B "$@"); then
+    echo "pre-push: cannot read the commit messages being pushed ($range_label)." >&2
+    exit 1
+  fi
+  if [ -n "$commit_msgs" ]; then
+    tmp_msg=$(mktemp)
+    printf '%s\n' "$commit_msgs" > "$tmp_msg"
+    if ! AWK_SKIP_ISSUE_REF=1 AWK_SKIP_ATTRIBUTION=1 \
+      sh "$REPO_ROOT/.githooks/commit-msg" "$tmp_msg"; then
+      rm -f "$tmp_msg"
+      exit 1
+    fi
+    rm -f "$tmp_msg"
+  fi
+}
+
+# Audit a new ref: every commit reachable from it that the destination is not
+# already known to hold. Only the remote-tracking refs of a remote that fetches
+# from the URL being pushed to ($2) say what the destination holds; a commit on
+# any other remote is unpublished there (deji/agent-skills#31). A remote whose
+# name prefixes another's ("<r>/...") is skipped, since --remotes=<r> would also
+# match that other remote's refs. With no match the whole history is audited.
+check_unpublished() {
+  target_oid="$1"
+  if [ -z "$PUSH_URL" ]; then
+    # A manual run with no destination: nothing leaves this machine.
+    check_range "$target_oid" --not --remotes
+    return
+  fi
+  all_remotes=$(git remote)
+  set -- "$target_oid" --not
+  while IFS= read -r remote; do
+    [ -n "$remote" ] || continue
+    nested=0
+    while IFS= read -r other; do
+      case "$other" in
+        "$remote"/*) nested=1 ;;
+      esac
+    done <<REMOTES
+$all_remotes
+REMOTES
+    [ "$nested" = "0" ] || continue
+    # Only the first URL: git fetch reads from it alone, so a remote with
+    # several URLs (set-url --add) knows nothing about the others.
+    if [ "$(git remote get-url -- "$remote" 2>/dev/null)" = "$PUSH_URL" ]; then
+      set -- "$@" "--remotes=$remote"
+    fi
+  done <<REMOTES
+$all_remotes
+REMOTES
+  check_range "$@"
+}
+
+# Scan every tag object a pushed ref points through: the header, tagger and
+# message go through the same commit-msg checks as commit messages. check_range
+# reads only commits, so a tag on an already-published commit would otherwise
+# publish its text unscanned (deji/agent-skills#59). A tag of a tag is scanned
+# at every level; a missing object ends the walk and check_range refuses it.
+check_tag_objects() {
+  tag_ref=$1
+  tag_oid=$2
+  while [ "$(git cat-file -t "$tag_oid" 2>/dev/null)" = "tag" ]; do
+    tmp_tag=$(mktemp)
+    if ! git cat-file tag "$tag_oid" > "$tmp_tag"; then
+      rm -f "$tmp_tag"
+      echo "pre-push: cannot read the tag object $tag_oid of $tag_ref." >&2
+      exit 1
+    fi
+    if ! AWK_SKIP_ISSUE_REF=1 AWK_SKIP_ATTRIBUTION=1 \
+      sh "$REPO_ROOT/.githooks/commit-msg" "$tmp_tag"; then
+      rm -f "$tmp_tag"
+      echo "pre-push: the tag object $tag_oid of $tag_ref carries text the commit-msg checks refuse (its message, name or tagger)." >&2
+      exit 1
+    fi
+    next_oid=$(sed -n '1s/^object //p' "$tmp_tag")
+    rm -f "$tmp_tag"
+    if [ -z "$next_oid" ]; then
+      echo "pre-push: cannot read the tagged object of $tag_oid ($tag_ref)." >&2
+      exit 1
+    fi
+    tag_oid=$next_oid
+  done
+}
+
+echo "==> [pre-push] Inspecting pushed refs and running repository hygiene suite..."
+# Keep git's ref lines so the repo-owned checks can replay them.
+TMP_REFS=$(mktemp "${TMPDIR:-/tmp}/awk-pre-push-refs.XXXXXX")
+cleanup_tmp_refs() {
+  rm -f "$TMP_REFS"
+}
+trap cleanup_tmp_refs EXIT
+trap 'cleanup_tmp_refs; exit 1' INT TERM HUP
+if [ ! -t 0 ]; then
+  cat > "$TMP_REFS"
+fi
+
+found_stdin=0
+while read -r local_ref local_oid remote_ref remote_oid; do
+  if [ -z "$local_ref" ]; then
+    continue
+  fi
+  found_stdin=1
+  if is_zero_oid "$local_oid"; then
+    continue
+  fi
+  # A ref must point at a commit (or a tag that peels to one): git rev-list
+  # lists nothing for a blob or tree, so it would pass every check unscanned
+  # (deji/agent-skills#32). A missing object falls through to check_range,
+  # which refuses what it cannot list.
+  if git cat-file -e "$local_oid" 2>/dev/null &&
+    ! git cat-file -e "${local_oid}^{commit}" 2>/dev/null; then
+    echo "pre-push: $local_ref points at $local_oid, which is not a commit; refusing to push it unscanned." >&2
+    exit 1
+  fi
+  check_tag_objects "$local_ref" "$local_oid"
+  if is_zero_oid "$remote_oid"; then
+    check_unpublished "$local_oid"
+  elif ! git cat-file -e "$remote_oid" 2>/dev/null; then
+    # The remote moved to an object this repository has never fetched (a
+    # force-push over it, for example). Its remote-tracking refs are stale, so
+    # neither the advertised tip nor --remotes can bound an audited range.
+    echo "pre-push: the remote tip $remote_oid of $remote_ref is not in this repository; run git fetch -- $(sh_quote "${REMOTE_NAME:-origin}") $(sh_quote "$remote_ref"), then push again." >&2
+    exit 1
+  elif ! git cat-file -e "${remote_oid}^{commit}" 2>/dev/null; then
+    # The remote tip is here but is not a commit (a tag on a blob or tree), so
+    # it cannot bound a range: audit the pushed side like a new branch.
+    check_unpublished "$local_oid"
+  else
+    check_range "${remote_oid}..${local_oid}"
+  fi
+done < "$TMP_REFS"
+
+if [ "$found_stdin" = "0" ]; then
+  head_oid=$(git rev-parse HEAD)
+  check_unpublished "$head_oid"
+fi
+
+sh "$REPO_ROOT/.githooks/pre-commit"
+
+# Repository-owned push checks: every executable file in
+# .githooks/pre-push.d/, in name order, run from the repository root with the
+# hook's own arguments and the pushed ref lines on stdin. They run after
+# pre-commit, so they also cover commits made with `git commit --no-verify`.
+# The kit never writes into that folder; a non-zero exit refuses the push.
+run_repo_push_checks() {
+  ext_dir="$REPO_ROOT/.githooks/pre-push.d"
+  [ -d "$ext_dir" ] || return 0
+  # Globbing is off for the kit's checks (set -f); this loop needs it.
+  set +f
+  for ext in "$ext_dir"/*; do
+    if [ ! -f "$ext" ] || [ ! -x "$ext" ]; then
+      continue
+    fi
+    if ! (cd "$REPO_ROOT" && "$ext" "$@" < "$TMP_REFS"); then
+      echo "pre-push: .githooks/pre-push.d/$(basename "$ext") refused the push." >&2
+      exit 1
+    fi
+  done
+  set -f
+}
+
+run_repo_push_checks "$@"
