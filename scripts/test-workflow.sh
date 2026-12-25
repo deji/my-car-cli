@@ -157,6 +157,13 @@ case "$1 $2" in
   "api user")
     if [ -n "${AWK_GH_USER_TSV:-}" ]; then printf '%s\n' "$AWK_GH_USER_TSV"; fi
     ;;
+  "api users/"*)
+    if [ -n "${AWK_GH_USERS_TSV:-}" ]; then
+      printf '%s\n' "$AWK_GH_USERS_TSV"
+    elif [ -n "${AWK_GH_USER_TSV:-}" ]; then
+      printf '%s\n' "$AWK_GH_USER_TSV"
+    fi
+    ;;
   "api "*)
     case "$*" in
       *"/timeline"*)
@@ -270,10 +277,10 @@ write_fixture_conf() {
   _conf_dir=$1
   _ui_regex=${2:-}
   if [ -n "$_ui_regex" ]; then
-    printf 'AWK_KIT_VERSION="1.18.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="true"\nUI_PATH_REGEX="%s"\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
+    printf 'AWK_KIT_VERSION="1.21.1"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="true"\nUI_PATH_REGEX="%s"\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
       "$STUB_LOGIN" "$_ui_regex" > "$_conf_dir/.agent-workflow.conf"
   else
-    printf 'AWK_KIT_VERSION="1.18.0"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="false"\nUI_PATH_REGEX=""\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
+    printf 'AWK_KIT_VERSION="1.21.1"\nOWNER_NAME="Fixture Owner"\nOWNER_LOGIN="%s"\nOWNER_DISPLAY="Fixture Owner"\nUI_EVIDENCE_ENABLED="false"\nUI_PATH_REGEX=""\nVERIFY_CMD="./scripts/test-workflow.sh"\nMAX_FILE_BYTES="5242880"\nPRE_COMMIT_EXTRA_EXCLUDES=""\nLESSONS_REQUIRED="true"\nCOORDINATOR_MODELS="claude-opus-* gemini-4-neon*"\n' \
       "$STUB_LOGIN" > "$_conf_dir/.agent-workflow.conf"
   fi
 }
@@ -311,6 +318,22 @@ assert_log_lacks() {
     no "$1" "gh log unexpectedly contains: $2"
   else
     ok "$1"
+  fi
+}
+
+# Copy only the kit's own hooks into a fixture. A repository's *.d checks may
+# need project files the fixture lacks (deji/agent-skills#118).
+copy_kit_hooks() {
+  mkdir -p "$1/.githooks"
+  cp "$REPO_ROOT/.githooks/commit-msg" "$REPO_ROOT/.githooks/pre-commit" \
+    "$REPO_ROOT/.githooks/pre-push" "$1/.githooks/"
+}
+
+assert_err_contains() {
+  if grep -Fq -e "$2" "$TMP_ROOT/last.err"; then
+    ok "$1"
+  else
+    no "$1" "stderr does not contain: $2"
   fi
 }
 
@@ -447,7 +470,11 @@ expect_ok "agent-commit resolves the owner co-author through gh" \
   run_in "$repo_ac" env GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
   "$AGENT_COMMIT" -m "docs: record the agent workflow" -m "Refs #6"
 
-assert_log_contains "agent-commit calls gh api user when AWK_CO_AUTHOR_EMAIL is unset" "api user"
+if [ -n "$OWNER_LOGIN" ]; then
+  assert_log_contains "agent-commit calls gh api users/<owner> when AWK_CO_AUTHOR_EMAIL is unset" "api users/$OWNER_LOGIN"
+else
+  assert_log_contains "agent-commit calls gh api user when AWK_CO_AUTHOR_EMAIL is unset" "api user"
+fi
 
 ac_body=$(run_in "$repo_ac" git log -1 --format=%B)
 case "$ac_body" in
@@ -488,6 +515,112 @@ export AWK_GH_USER_TSV
 expect_fail "agent-commit refuses a gh login that is not the expected owner" \
   run_in "$repo_ac" env GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
   "$AGENT_COMMIT" -m "docs: wrong owner" -m "Refs #6"
+AWK_GH_USER_TSV=$(printf '%s\t%s' "$STUB_ACCOUNT_ID" "$STUB_LOGIN")
+export AWK_GH_USER_TSV
+
+# Hermetic machine-account tests for agent-commit.sh using a copied scripts/ and .githooks/.
+repo_ac_machine=$(new_repo agent-commit-machine) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+cp -R "$REPO_ROOT/scripts" "$repo_ac_machine/scripts"
+copy_kit_hooks "$repo_ac_machine"
+run_in "$repo_ac_machine" git config core.hooksPath "$repo_ac_machine/.githooks"
+cat > "$repo_ac_machine/.agent-workflow.conf" <<'EOF'
+OWNER_NAME="Fixture Owner"
+OWNER_LOGIN="fixture-owner"
+OWNER_DISPLAY="Fixture"
+UI_EVIDENCE_ENABLED="false"
+UI_PATH_REGEX=""
+AGENT_LOGINS="fixture-bot"
+EOF
+MAC_COMMIT="$repo_ac_machine/scripts/agent-commit.sh"
+
+# Even when gh api user is the machine account, agent-commit resolves the owner via users/<login>.
+stage_change "$repo_ac_machine" machine-gh-login
+AWK_GH_USER_TSV=$(printf '9999\tfixture-bot')
+AWK_GH_USERS_TSV=$(printf '4242\tfixture-owner')
+export AWK_GH_USER_TSV AWK_GH_USERS_TSV
+: > "$AWK_GH_LOG"
+expect_ok "agent-commit resolves OWNER_LOGIN via gh api users/<login> while gh is logged in as machine account" \
+  run_in "$repo_ac_machine" env GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  "$MAC_COMMIT" -m "feat: machine session commit" -m "Refs #6"
+assert_log_contains "agent-commit queries users/fixture-owner" "api users/fixture-owner"
+mac_body=$(run_in "$repo_ac_machine" git log -1 --format=%B)
+case "$mac_body" in
+  *"Co-authored-by: Fixture Owner <4242+fixture-owner@users.noreply.github.com>"*)
+    ok "agent-commit attributes human owner even when gh api user is machine account"
+    ;;
+  *)
+    no "agent-commit attributes human owner even when gh api user is machine account" "body was: $mac_body"
+    ;;
+esac
+
+# Invalid owner login characters are rejected before calling gh.
+stage_change "$repo_ac_machine" bad-owner-chars
+: > "$AWK_GH_LOG"
+expect_fail "agent-commit rejects invalid characters in expected owner login before calling gh" \
+  run_in "$repo_ac_machine" env AWK_EXPECTED_OWNER_LOGIN="../evil" \
+  GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  "$MAC_COMMIT" -m "feat: bad owner login" -m "Refs #6"
+assert_log_lacks "agent-commit does not call gh on invalid owner login" "api users/"
+
+# A valid first line must not carry an invalid second line past the check.
+stage_change "$repo_ac_machine" multiline-owner
+: > "$AWK_GH_LOG"
+expect_fail "agent-commit rejects a multi-line expected owner login" \
+  run_in "$repo_ac_machine" env AWK_EXPECTED_OWNER_LOGIN="$(printf 'fixture-owner\n../evil')" \
+  GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  "$MAC_COMMIT" -m "feat: multi-line owner login" -m "Refs #6"
+assert_log_lacks "agent-commit does not call gh on a multi-line owner login" "api users/"
+
+# Expected login listed in AGENT_LOGINS is refused.
+stage_change "$repo_ac_machine" owner-is-machine
+expect_fail "agent-commit refuses OWNER_LOGIN listed in AGENT_LOGINS" \
+  run_in "$repo_ac_machine" env AWK_EXPECTED_OWNER_LOGIN="FIXTURE-BOT" \
+  GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  "$MAC_COMMIT" -m "feat: machine as owner" -m "Refs #6"
+
+# AWK_CO_AUTHOR_EMAIL naming a machine identity is refused.
+for bad_coauthor in \
+  "fixture-bot@users.noreply.github.com" \
+  "1234+fixture-bot@users.noreply.github.com" \
+  "1234+FIXTURE-BOT@users.noreply.github.com"; do
+  stage_change "$repo_ac_machine" "coauthor-$(printf '%s' "$bad_coauthor" | cksum | awk '{print $1}')"
+  expect_fail "agent-commit refuses machine AWK_CO_AUTHOR_EMAIL $bad_coauthor" \
+    run_in "$repo_ac_machine" env AWK_CO_AUTHOR_EMAIL="$bad_coauthor" \
+    GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+    "$MAC_COMMIT" -m "feat: machine coauthor" -m "Refs #6"
+done
+
+# With OWNER_LOGIN unset, gh api user runs and refuses AGENT_LOGINS (exact, case-insensitive) but allows similar logins.
+cat > "$repo_ac_machine/.agent-workflow.conf" <<'EOF'
+OWNER_NAME="Fixture Owner"
+OWNER_LOGIN=""
+OWNER_DISPLAY="Fixture"
+UI_EVIDENCE_ENABLED="false"
+UI_PATH_REGEX=""
+AGENT_LOGINS="fixture-bot"
+EOF
+unset AWK_GH_USERS_TSV
+stage_change "$repo_ac_machine" no-owner-machine
+AWK_GH_USER_TSV=$(printf '9999\tFIXTURE-BOT')
+export AWK_GH_USER_TSV
+: > "$AWK_GH_LOG"
+expect_fail "agent-commit without OWNER_LOGIN refuses gh api user returning an AGENT_LOGINS login" \
+  run_in "$repo_ac_machine" env GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  "$MAC_COMMIT" -m "feat: no owner machine" -m "Refs #6"
+assert_log_contains "agent-commit without OWNER_LOGIN calls gh api user" "api user"
+
+for non_machine_login in notfixture-bot fixture-bot2; do
+  stage_change "$repo_ac_machine" "no-owner-$non_machine_login"
+  AWK_GH_USER_TSV=$(printf '5555\t%s' "$non_machine_login")
+  export AWK_GH_USER_TSV
+  expect_ok "agent-commit without OWNER_LOGIN does not substring-match $non_machine_login against fixture-bot" \
+    run_in "$repo_ac_machine" env GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+    "$MAC_COMMIT" -m "feat: similar login $non_machine_login" -m "Refs #6"
+done
+unset AWK_GH_USER_TSV AWK_GH_USERS_TSV
 AWK_GH_USER_TSV=$(printf '%s\t%s' "$STUB_ACCOUNT_ID" "$STUB_LOGIN")
 export AWK_GH_USER_TSV
 
@@ -559,6 +692,98 @@ write_msg 'feat: use prefix #6 in test fixture
 
 Refs #6'
 expect_ok "commit-msg does not false-positive on prefix #6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+# Auto-closing keyword forms: glued colon, space before colon, GH-<n>, full GitHub issue URL.
+write_msg 'feat: add the workflow
+
+Fixes:#6'
+expect_fail "commit-msg rejects glued-colon Fixes:#6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Closes:octo-org/octo-repo#6'
+expect_fail "commit-msg rejects glued-colon cross-repo Closes:octo-org/octo-repo#6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Fixes : #6'
+expect_fail "commit-msg rejects space-before-colon Fixes : #6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Resolves :#6'
+expect_fail "commit-msg rejects space-before-colon Resolves :#6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes GH-6'
+expect_fail "commit-msg rejects GH-<n> form Fixes GH-6" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Closes:gh-42'
+expect_fail "commit-msg rejects lowercase glued-colon Closes:gh-42" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes https://github.com/octo-org/octo-repo/issues/6'
+expect_fail "commit-msg rejects full GitHub issue URL" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Closes: http://github.com/octo-org/octo-repo/issues/6'
+expect_fail "commit-msg rejects http GitHub issue URL with colon" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+# Benign non-matches for auto-closing keyword check.
+write_msg 'feat: add the workflow
+
+Refs #6
+Refs GH-6
+Refs https://github.com/octo-org/octo-repo/issues/6'
+expect_ok "commit-msg allows non-closing Refs before issue targets" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes https://example.test/octo-org/octo-repo/issues/6'
+expect_ok "commit-msg allows non-GitHub issue URL after Fixes" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes#6'
+expect_ok "commit-msg does not false-positive on Fixes#6 without colon or space" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+Fixes #6abc
+Fixes GH-6abc
+Fixes https://github.com/octo-org/octo-repo/issues/6abc'
+expect_ok "commit-msg does not false-positive on partial trailing word tokens" \
+  run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+write_msg 'feat: add the workflow
+
+Refs #6
+prefixFixes #6'
+expect_ok "commit-msg does not false-positive on leading word character prefixFixes #6" \
   run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
 
 write_msg 'Merge branch fixture into main'
@@ -702,6 +927,85 @@ bot fixture@bots.invalid human someone@example.test service noreply@github.com
 owner 4242+deji@users.noreply.github.com test someone@example.invalid'
 expect_ok "commit-msg allows synthetic identifiers and allowlisted mailboxes" \
   run_in "$repo_cm" sh "$HOOK" "$repo_cm/msg.txt"
+
+# --- Machine accounts (AGENT_LOGINS) in commit-msg ------------------------
+
+repo_cm_machine=$(new_repo commit-msg-machine) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+run_in "$repo_cm_machine" git remote add origin 'https://github.invalid/example/repo.git'
+printf 'AGENT_LOGINS="fixture-bot"\n' >> "$repo_cm_machine/.agent-workflow.conf"
+
+write_cm_machine_msg() {
+  printf '%s\n' "$1" > "$repo_cm_machine/msg.txt"
+}
+
+for machine_email in \
+  "fixture-bot@users.noreply.github.com" \
+  "12345+fixture-bot@users.noreply.github.com" \
+  "12345+FIXTURE-BOT@users.noreply.github.com"; do
+  write_cm_machine_msg 'feat: direct machine commit
+
+Refs #6'
+  expect_fail "commit-msg rejects direct commit by machine identity $machine_email" \
+    run_in "$repo_cm_machine" env \
+    GIT_AUTHOR_NAME="Fixture Machine" GIT_AUTHOR_EMAIL="$machine_email" \
+    GIT_COMMITTER_NAME="Fixture Machine" GIT_COMMITTER_EMAIL="$machine_email" \
+    sh "$HOOK" "$repo_cm_machine/msg.txt"
+  assert_err_contains "commit-msg direct machine refusal points to scripts/agent-commit.sh" \
+    "scripts/agent-commit.sh"
+done
+
+for non_machine_email in \
+  "notfixture-bot@users.noreply.github.com" \
+  "12345+fixture-bot2@users.noreply.github.com" \
+  "abc+fixture-bot@users.noreply.github.com"; do
+  write_cm_machine_msg 'feat: non-machine commit
+
+Refs #6'
+  expect_ok "commit-msg does not match $non_machine_email against fixture-bot" \
+    run_in "$repo_cm_machine" env \
+    GIT_AUTHOR_NAME="Fixture Human" GIT_AUTHOR_EMAIL="$non_machine_email" \
+    GIT_COMMITTER_NAME="Fixture Human" GIT_COMMITTER_EMAIL="$non_machine_email" \
+    sh "$HOOK" "$repo_cm_machine/msg.txt"
+done
+
+write_cm_machine_msg 'feat: bot change with machine coauthor
+
+Refs #6
+
+Co-authored-by: Fixture Machine <12345+fixture-bot@users.noreply.github.com>'
+expect_fail "commit-msg rejects machine identity as human Co-authored-by trailer" \
+  run_in "$repo_cm_machine" env \
+  GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  GIT_COMMITTER_NAME="Fixture Bot" GIT_COMMITTER_EMAIL="fixture@bots.invalid" \
+  sh "$HOOK" "$repo_cm_machine/msg.txt"
+
+write_cm_machine_msg 'Merge branch fixture into main'
+run_in "$repo_cm_machine" git rev-parse HEAD > "$repo_cm_machine/.git/MERGE_HEAD"
+expect_ok "commit-msg exempts genuine merge commit by machine identity from attribution" \
+  run_in "$repo_cm_machine" env \
+  GIT_AUTHOR_NAME="Fixture Machine" GIT_AUTHOR_EMAIL="12345+fixture-bot@users.noreply.github.com" \
+  GIT_COMMITTER_NAME="Fixture Machine" GIT_COMMITTER_EMAIL="12345+fixture-bot@users.noreply.github.com" \
+  sh "$HOOK" "$repo_cm_machine/msg.txt"
+
+write_cm_machine_msg 'Merge branch fixture into main'
+expect_fail "commit-msg keeps attribution check on @bots.invalid genuine merge commit" \
+  run_in "$repo_cm_machine" env \
+  GIT_AUTHOR_NAME="Fixture Bot" GIT_AUTHOR_EMAIL="fixture@bots.invalid" \
+  GIT_COMMITTER_NAME="Fixture Bot" GIT_COMMITTER_EMAIL="fixture@bots.invalid" \
+  sh "$HOOK" "$repo_cm_machine/msg.txt"
+rm -f "$repo_cm_machine/.git/MERGE_HEAD"
+
+: > "$repo_cm_machine/.git/MERGE_HEAD"
+write_cm_machine_msg 'Merge branch fixture into main'
+expect_fail "commit-msg does not exempt machine identity when MERGE_HEAD is empty" \
+  run_in "$repo_cm_machine" env \
+  GIT_AUTHOR_NAME="Fixture Machine" GIT_AUTHOR_EMAIL="12345+fixture-bot@users.noreply.github.com" \
+  GIT_COMMITTER_NAME="Fixture Machine" GIT_COMMITTER_EMAIL="12345+fixture-bot@users.noreply.github.com" \
+  sh "$HOOK" "$repo_cm_machine/msg.txt"
+rm -f "$repo_cm_machine/.git/MERGE_HEAD"
 
 # --- UI evidence: disabled versus enabled ----------------------------------
 
@@ -870,6 +1174,147 @@ ac_head=$(run_in "$repo_ct" git rev-parse HEAD)
 expect_fail "check-title rejects a PR whose commits contain an auto-closing keyword" \
   run_in "$repo_ct" "$CHECK_TITLE" --event pull_request --title "Human PR title" \
   --base-sha "$ac_base" --head-sha "$ac_head"
+
+# PR body auto-closing keyword forms: glued colon, space before colon, GH-<n>, full GitHub issue URL.
+expect_fail "check-title rejects PR body glued-colon Fixes:#6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes:#6"
+
+expect_fail "check-title rejects PR body glued-colon cross-repo Closes:octo-org/octo-repo#6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Closes:octo-org/octo-repo#6"
+
+expect_fail "check-title rejects PR body space-before-colon Fixes : #6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes : #6"
+
+expect_fail "check-title rejects PR body space-before-colon Resolves :#6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Resolves :#6"
+
+expect_fail "check-title rejects PR body GH-<n> form Fixes GH-6" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes GH-6"
+
+expect_fail "check-title rejects PR body lowercase glued-colon Closes:gh-42" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Closes:gh-42"
+
+expect_fail "check-title rejects PR body full GitHub issue URL" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes https://github.com/octo-org/octo-repo/issues/6"
+
+expect_fail "check-title rejects PR body http GitHub issue URL with colon" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Closes: http://github.com/octo-org/octo-repo/issues/6"
+
+# PR body benign non-matches.
+expect_ok "check-title allows non-closing Refs before issue targets in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Refs #6, Refs GH-6, Refs https://github.com/octo-org/octo-repo/issues/6"
+
+expect_ok "check-title allows non-GitHub issue URL after Fixes in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes https://example.test/octo-org/octo-repo/issues/6"
+
+expect_ok "check-title does not false-positive on Fixes#6 without colon or space in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes#6"
+
+expect_ok "check-title does not false-positive on partial trailing word tokens in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "Fixes #6abc and Fixes GH-6abc and Fixes https://github.com/octo-org/octo-repo/issues/6abc"
+
+expect_ok "check-title does not false-positive on leading word character prefixFixes #6 in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "prefixFixes #6"
+
+multiline_body=$(printf 'Fixes\n#6')
+expect_ok "check-title keeps autoclose matching on a single line in PR body" \
+  "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --body "$multiline_body"
+
+# Commit-range auto-closing keyword forms in check-title.
+for ac_msg in \
+  "chore: Fixes:#6" \
+  "chore: Fixes : #6" \
+  "chore: Fixes GH-6" \
+  "chore: Fixes https://github.com/octo-org/octo-repo/issues/6"
+do
+  ac_range_base=$(run_in "$repo_ct" git rev-parse HEAD)
+  stage_change "$repo_ct" "autoclose-range-$(printf '%s' "$ac_msg" | cksum | awk '{print $1}')"
+  run_in "$repo_ct" git commit --no-verify -q -m "$ac_msg"
+  ac_range_head=$(run_in "$repo_ct" git rev-parse HEAD)
+  expect_fail "check-title rejects commit-range auto-closing form: $ac_msg" \
+    run_in "$repo_ct" "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+    --base-sha "$ac_range_base" --head-sha "$ac_range_head"
+done
+
+ac_ok_base=$(run_in "$repo_ct" git rev-parse HEAD)
+stage_change "$repo_ct" autoclose-range-benign
+run_in "$repo_ct" git commit --no-verify -q -m "chore: Refs #6, Fixes#6, Fixes #6abc, prefixFixes #6, Fixes https://example.test/octo-org/octo-repo/issues/6"
+ac_ok_head=$(run_in "$repo_ct" git rev-parse HEAD)
+expect_ok "check-title allows benign non-matching forms in commit-range" \
+  run_in "$repo_ct" "$CHECK_TITLE" --event pull_request --title "Human PR title" \
+  --base-sha "$ac_ok_base" --head-sha "$ac_ok_head"
+
+# Hermetic machine-account tests for check-title.sh using copied scripts/.
+repo_ct_machine=$(new_repo check-title-machine) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+cp -R "$REPO_ROOT/scripts" "$repo_ct_machine/scripts"
+printf 'AGENT_LOGINS="fixture-bot"\n' >> "$repo_ct_machine/.agent-workflow.conf"
+CT_MAC="$repo_ct_machine/scripts/check-title.sh"
+
+ct_mac_base=$(run_in "$repo_ct_machine" git rev-parse HEAD)
+stage_change "$repo_ct_machine" mac-commit
+run_in "$repo_ct_machine" git -c user.name="Fixture Machine" -c user.email="12345+fixture-bot@users.noreply.github.com" \
+  commit --no-verify -q -m "chore: machine commit" -m "Refs #6"
+ct_mac_head=$(run_in "$repo_ct_machine" git rev-parse HEAD)
+
+expect_fail "check-title enforces agent PR title when commit range includes machine identity" \
+  run_in "$repo_ct_machine" "$CT_MAC" --event pull_request --title "Human PR title" \
+  --base-sha "$ct_mac_base" --head-sha "$ct_mac_head"
+expect_ok "check-title accepts valid agent PR title when commit range includes machine identity" \
+  run_in "$repo_ct_machine" "$CT_MAC" --event pull_request --title "[t3-code grok-4.7 high] Machine PR title" \
+  --base-sha "$ct_mac_base" --head-sha "$ct_mac_head"
+
+ct_other_base=$(run_in "$repo_ct_machine" git rev-parse HEAD)
+stage_change "$repo_ct_machine" not-mac-commit
+run_in "$repo_ct_machine" git -c user.name="Other User" -c user.email="notfixture-bot@users.noreply.github.com" \
+  commit --no-verify -q -m "chore: non-machine commit" -m "Refs #6"
+ct_other_head=$(run_in "$repo_ct_machine" git rev-parse HEAD)
+expect_ok "check-title does not substring-match notfixture-bot against fixture-bot in commit range" \
+  run_in "$repo_ct_machine" "$CT_MAC" --event pull_request --title "Human PR title" \
+  --base-sha "$ct_other_base" --head-sha "$ct_other_head"
+
+printf '{"pull_request":{"title":"Human PR title","body":"Refs #6","user":{"login":"FIXTURE-BOT"},"base":{"sha":"%s"},"head":{"sha":"%s"}}}\n' \
+  "$ct_other_base" "$ct_other_head" > "$TMP_ROOT/ct-pr-machine.json"
+expect_fail "check-title enforces agent PR title when pull_request.user.login is in AGENT_LOGINS" \
+  run_in "$repo_ct_machine" env GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$TMP_ROOT/ct-pr-machine.json" \
+  "$CT_MAC"
+
+printf '{"pull_request":{"title":"[t3-code grok-4.7 high] Machine PR","body":"Refs #6","user":{"login":"fixture-bot"},"base":{"sha":"%s"},"head":{"sha":"%s"}}}\n' \
+  "$ct_other_base" "$ct_other_head" > "$TMP_ROOT/ct-pr-machine-ok.json"
+expect_ok "check-title accepts valid agent PR title when pull_request.user.login is in AGENT_LOGINS" \
+  run_in "$repo_ct_machine" env GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$TMP_ROOT/ct-pr-machine-ok.json" \
+  "$CT_MAC"
+
+printf '{"issue":{"title":"Human issue title","body":"Refs #6","user":{"login":"fixture-bot"}}}\n' > "$TMP_ROOT/ct-issue-machine.json"
+expect_fail "check-title enforces agent issue title when issue.user.login is in AGENT_LOGINS" \
+  run_in "$repo_ct_machine" env GITHUB_EVENT_NAME=issues GITHUB_EVENT_PATH="$TMP_ROOT/ct-issue-machine.json" \
+  "$CT_MAC"
+
+printf '{"issue":{"title":"[t3-code] Machine issue","body":"Refs #6","user":{"login":"fixture-bot"}}}\n' > "$TMP_ROOT/ct-issue-machine-ok.json"
+expect_ok "check-title accepts valid agent issue title when issue.user.login is in AGENT_LOGINS" \
+  run_in "$repo_ct_machine" env GITHUB_EVENT_NAME=issues GITHUB_EVENT_PATH="$TMP_ROOT/ct-issue-machine-ok.json" \
+  "$CT_MAC"
+
+printf '{"issue":{"title":"Human issue title","body":"Refs #6","user":{"login":"fixture-bot2"}}}\n' > "$TMP_ROOT/ct-issue-other.json"
+expect_ok "check-title does not substring-match fixture-bot2 against fixture-bot on issues" \
+  run_in "$repo_ct_machine" env GITHUB_EVENT_NAME=issues GITHUB_EVENT_PATH="$TMP_ROOT/ct-issue-other.json" \
+  "$CT_MAC"
 
 printf '\n== scripts/gh-issue-workflow.sh ==\n'
 
@@ -1320,7 +1765,7 @@ repo_hashes=$(new_repo forbid-hashes) || exit 1
 # The setting is read from that repository's own config, so the script must live
 # there: REPO_ROOT is derived from the script's own path.
 cp -R "$REPO_ROOT/scripts" "$repo_hashes/scripts"
-cp -R "$REPO_ROOT/.githooks" "$repo_hashes/.githooks"
+copy_kit_hooks "$repo_hashes"
 printf 'FORBID_COMMIT_HASHES="true"\n' >> "$repo_hashes/.agent-workflow.conf"
 HASH_WORKFLOW="$repo_hashes/scripts/gh-issue-workflow.sh"
 hash_short=$(run_in "$repo_hashes" git rev-parse --short=7 HEAD)
@@ -1373,7 +1818,7 @@ assert_log_contains "the environment override posts the hash body" "issue commen
 
 repo_hashes_default=$(new_repo forbid-hashes-default) || exit 1
 cp -R "$REPO_ROOT/scripts" "$repo_hashes_default/scripts"
-cp -R "$REPO_ROOT/.githooks" "$repo_hashes_default/.githooks"
+copy_kit_hooks "$repo_hashes_default"
 DEFAULT_HASH_WORKFLOW="$repo_hashes_default/scripts/gh-issue-workflow.sh"
 default_short=$(run_in "$repo_hashes_default" git rev-parse --short=7 HEAD)
 : > "$AWK_GH_LOG"
@@ -1634,6 +2079,215 @@ fi
 
 expect_exit 1 "gh-issue-workflow stats rejects --limit 0" \
   run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --limit 0
+
+# --- stats --repo and the per-row --json fields ----------------------------
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats --repo passes the repository to gh" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo deji/x
+assert_log_contains "stats --repo reaches gh as -R deji/x" "issue list -R deji/x --state closed --limit 50"
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats --repo=owner/name passes the repository to gh" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo=deji/y
+assert_log_contains "stats --repo= reaches gh as -R deji/y" "issue list -R deji/y --state closed"
+
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats without --repo sends no -R" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats
+assert_log_lacks "stats without --repo sends no -R" " -R "
+
+: > "$AWK_GH_LOG"
+expect_exit 1 "gh-issue-workflow stats rejects a malformed --repo" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo "not a repo"
+assert_log_lacks "stats rejects a malformed --repo before calling gh" "issue list"
+if grep -Fq 'must be <owner/name>' "$TMP_ROOT/last.err"; then
+  ok "stats names the malformed --repo"
+else
+  no "stats names the malformed --repo" "stderr: $(last_error)"
+fi
+
+expect_exit 1 "gh-issue-workflow stats rejects --repo= with no value" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo=
+expect_exit 1 "gh-issue-workflow stats rejects --repo with no value" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --repo
+
+cat > "$TMP_ROOT/stats-fields-issues.json" <<'JSON'
+[
+  {
+    "number": 50,
+    "title": "Upgrade agent-workflow-kit in agent-evals",
+    "closedAt": "2026-02-01T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-01T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-01T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `opencode` (`opencode-go/deepseek-v4.1-flash`, effort: `High`)_\n\nimpl"},
+      {"createdAt": "2026-02-01T02:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 0"},
+      {"createdAt": "2026-02-01T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `grok` (`grok-4.7`)_\n\nPass 1 (`CHANGES_REQUESTED`): needs a test\n\nPass 2\nVerdict: APPROVED\nImportant: 0 · Nits: 0"}
+    ]
+  },
+  {
+    "number": 51,
+    "title": "Fix stats parsing",
+    "closedAt": "2026-02-02T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-02T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-02T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `claude` (`claude-opus-5-5-medium`)_\n\nimpl"},
+      {"createdAt": "2026-02-02T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nVerdict: APPROVED\nImportant: 0 · Nits: 0"}
+    ]
+  },
+  {
+    "number": 52,
+    "title": "Kit rollout to the remaining repos",
+    "closedAt": "2026-02-03T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-03T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-03T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: human_\n\nimpl"},
+      {"createdAt": "2026-02-03T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: human_\n\nRound 1 notes, no verdict yet.\nSelf-review: looks fine"},
+      {"createdAt": "2026-02-03T02:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nRound 3 check\nVerdict: APPROVED\nImportant: 0 · Nits: 0"}
+    ]
+  },
+  {
+    "number": 53,
+    "title": "Add --repo to stats",
+    "closedAt": "2026-02-04T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-04T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-04T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `antigravity` (`gemini-4-hydrogen`)_\n\nimpl"},
+      {"createdAt": "2026-02-04T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nRound 1: APPROVED with nits\nImportant: 0 · Nits: 1\n\nRound 2: re-checked\nVerdict: APPROVED\nImportant: 0 · Nits: 0"}
+    ]
+  },
+  {
+    "number": 54,
+    "title": "Migrate agent-workflow-kit consumers",
+    "closedAt": "2026-02-05T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-05T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"}
+    ]
+  },
+  {
+    "number": 55,
+    "title": "Summarised review with no round markers",
+    "closedAt": "2026-02-06T04:00:00Z",
+    "comments": [
+      {"createdAt": "2026-02-06T00:00:00Z", "body": "## [PLAN]\n\n_Contributor: human_\n\nplan"},
+      {"createdAt": "2026-02-06T00:30:00Z", "body": "## [IMPLEMENTATION]\n\n_Contributor: `claude` (`claude-opus-5-5`)_\n\nimpl"},
+      {"createdAt": "2026-02-06T01:00:00Z", "body": "## [REVIEW]\n\n_Contributor: `antigravity` (`gemini-4-neon`)_\n\nAPPROVED after one round. The first review asked for changes; all were fixed."}
+    ]
+  }
+]
+JSON
+
+export AWK_GH_ISSUE_LIST_JSON="$TMP_ROOT/stats-fields-issues.json"
+: > "$AWK_GH_LOG"
+expect_ok "gh-issue-workflow stats --json --repo prints the per-row fields" \
+  run_in "$repo_iw" "$ISSUE_WORKFLOW" stats --json --repo deji/x
+assert_log_contains "stats --json --repo reaches gh as -R deji/x" "issue list -R deji/x --state closed --limit 50"
+
+python3 - "$TMP_ROOT/last.out" > "$TMP_ROOT/stats-fields.checks" <<'PY'
+import json
+import sys
+
+results = []
+
+
+def check(label, actual, expected):
+    # type() too, so True never passes for 1 and None never for "<missing>".
+    if type(actual) is type(expected) and actual == expected:
+        results.append(("PASS", label, ""))
+    else:
+        results.append(
+            ("FAIL", label, "expected %r, got %r" % (expected, actual))
+        )
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        payload = json.load(handle)
+    rows = {row["number"]: row for row in payload["issues"]}
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print("FAIL|stats --json output parses|%s" % exc)
+    sys.exit(0)
+
+EXPECTED = {
+    50: {
+        "implementer_effort": "high",
+        "reviewer_model": "grok-4.7",
+        "self_review": False,
+        "chore": True,
+        "rounds_from_text": 2,
+        "round1_verdict": "CHANGES REQUESTED",
+        "review_unclear": False,
+    },
+    51: {
+        "implementer_effort": "medium",
+        "reviewer_model": "claude-opus-5-5",
+        "self_review": True,
+        "chore": False,
+        "rounds_from_text": None,
+        "round1_verdict": None,
+        "review_unclear": False,
+    },
+    52: {
+        "implementer_effort": None,
+        "reviewer_model": None,
+        "self_review": True,
+        "chore": True,
+        "rounds_from_text": 3,
+        "round1_verdict": None,
+        "review_unclear": True,
+    },
+    53: {
+        "implementer_effort": None,
+        "reviewer_model": "claude-opus-5-5",
+        "self_review": False,
+        "chore": False,
+        "rounds_from_text": 2,
+        "round1_verdict": "APPROVED",
+        "review_unclear": False,
+    },
+    54: {
+        "implementer_effort": None,
+        "reviewer_model": None,
+        "self_review": False,
+        "chore": True,
+        "rounds_from_text": None,
+        "round1_verdict": None,
+        "review_unclear": False,
+    },
+    55: {
+        "implementer_effort": None,
+        "reviewer_model": "gemini-4-neon",
+        "self_review": False,
+        "chore": False,
+        "rounds_from_text": None,
+        "round1_verdict": None,
+        "review_unclear": True,
+    },
+}
+for number in sorted(EXPECTED):
+    row = rows.get(number, {})
+    for name, expected in EXPECTED[number].items():
+        check(
+            "stats --json #%d %s is %r" % (number, name, expected),
+            row.get(name, "<missing>"),
+            expected,
+        )
+
+for status, label, detail in results:
+    print("%s|%s|%s" % (status, label, detail))
+PY
+
+if [ ! -s "$TMP_ROOT/stats-fields.checks" ]; then
+  no "stats --json per-row field checks ran" "the checker printed nothing"
+fi
+while IFS='|' read -r _field_status _field_label _field_detail; do
+  if [ "$_field_status" = "PASS" ]; then
+    ok "$_field_label"
+  else
+    no "$_field_label" "$_field_detail"
+  fi
+done < "$TMP_ROOT/stats-fields.checks"
+
 unset AWK_GH_ISSUE_LIST_JSON
 
 # --- UI evidence enabled through the environment override ------------------
@@ -2092,7 +2746,7 @@ repo_coord_off=$(new_repo coordinator-tripwire-off) || exit 1
 # The opt-out is read from that repository's own config, so the script must
 # live there: REPO_ROOT is derived from the script's own path.
 cp -R "$REPO_ROOT/scripts" "$repo_coord_off/scripts"
-cp -R "$REPO_ROOT/.githooks" "$repo_coord_off/.githooks"
+copy_kit_hooks "$repo_coord_off"
 printf 'COORDINATOR_MODELS=""\n' >> "$repo_coord_off/.agent-workflow.conf"
 COORD_OFF_WORKFLOW="$repo_coord_off/scripts/gh-issue-workflow.sh"
 
@@ -2457,7 +3111,7 @@ repo_triage=$(new_repo triage) || {
   exit 1
 }
 cp -R "$REPO_ROOT/scripts" "$repo_triage/scripts"
-cp -R "$REPO_ROOT/.githooks" "$repo_triage/.githooks"
+copy_kit_hooks "$repo_triage"
 TRIAGE="$repo_triage/scripts/gh-triage.py"
 
 python3 - "$TMP_ROOT/triage-list.json" "$TMP_ROOT/triage-labels.json" <<'PY'
@@ -2616,6 +3270,16 @@ issues = [
         "author": {"login": "trusted-guest"},
         "comments": [],
     },
+    {
+        "number": 23,
+        "title": "[claude] Older agent-prefixed issue",
+        "state": "OPEN",
+        "createdAt": ts(180),
+        "url": "https://github.invalid/example/repo/issues/23",
+        "labels": [],
+        "author": owner,
+        "comments": [],
+    },
 ]
 with open(sys.argv[1], "w", encoding="utf-8") as handle:
     json.dump(issues, handle)
@@ -2638,14 +3302,20 @@ assert_log_contains "gh-triage queue creates missing duplicate label" "label cre
 
 queue_numbers=$(python3 -c 'import json,sys; print(",".join(str(r["number"]) for r in json.load(open(sys.argv[1]))))' "$TMP_ROOT/last.out")
 if [ "$queue_numbers" = "16,21,15" ]; then
-  ok "gh-triage queue filters ineligible issues and orders priority then oldest"
+  ok "gh-triage queue filters ineligible issues and orders priority, owner-filed, then oldest"
 else
-  no "gh-triage queue filters ineligible issues and orders priority then oldest" "got: $queue_numbers"
+  no "gh-triage queue filters ineligible issues and orders priority, owner-filed, then oldest" "got: $queue_numbers"
 fi
 
 : > "$AWK_GH_LOG"
 expect_ok "gh-triage queue works with an explicit --limit" \
   run_in "$repo_triage" "$TRIAGE" queue --limit 10
+queue_all_numbers=$(python3 -c 'import json,sys; print(",".join(str(r["number"]) for r in json.load(open(sys.argv[1]))))' "$TMP_ROOT/last.out")
+if [ "$queue_all_numbers" = "16,21,15,14,23" ]; then
+  ok "gh-triage queue sorts older agent-prefixed issue after owner-filed eligible issues"
+else
+  no "gh-triage queue sorts older agent-prefixed issue after owner-filed eligible issues" "got: $queue_all_numbers"
+fi
 if grep -Fq '"number": 15' "$TMP_ROOT/last.out"; then
   ok "gh-triage queue keeps an issue from the owner"
 else
@@ -2669,6 +3339,41 @@ if grep -Fq '"number": 22' "$TMP_ROOT/last.out"; then
 else
   no "gh-triage queue includes an issue from TRIAGE_TRUSTED_AUTHORS" "$(head -c 300 "$TMP_ROOT/last.out")"
 fi
+cp "$TMP_ROOT/triage-conf.orig" "$repo_triage/.agent-workflow.conf"
+
+# AGENT_LOGINS issues are trusted and sort as agent-filed even without a title prefix.
+python3 - "$TMP_ROOT/triage-machine-list.json" <<'PY'
+import datetime
+import json
+import os
+import sys
+
+now = datetime.datetime.now(datetime.timezone.utc)
+def ts(minutes_ago: int) -> str:
+    return (now - datetime.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+owner = {"login": os.environ.get("STUB_LOGIN", "deji")}
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    json.dump([
+        {"number": 41, "title": "Older machine issue without prefix", "state": "OPEN", "createdAt": ts(180),
+         "url": "https://github.invalid/example/repo/issues/41", "labels": [], "author": {"login": "FIXTURE-MACHINE"}, "comments": []},
+        {"number": 42, "title": "Newer owner issue", "state": "OPEN", "createdAt": ts(60),
+         "url": "https://github.invalid/example/repo/issues/42", "labels": [], "author": owner, "comments": []},
+        {"number": 43, "title": "Unknown author issue", "state": "OPEN", "createdAt": ts(200),
+         "url": "https://github.invalid/example/repo/issues/43", "labels": [], "author": {"login": "stranger"}, "comments": []},
+    ], handle)
+PY
+export AWK_GH_ISSUE_LIST_JSON="$TMP_ROOT/triage-machine-list.json"
+printf 'AGENT_LOGINS="fixture-machine"\n' >> "$repo_triage/.agent-workflow.conf"
+expect_ok "gh-triage queue trusts AGENT_LOGINS and sorts machine-authored issues after owner-filed" \
+  run_in "$repo_triage" "$TRIAGE" queue --limit 10
+machine_queue=$(python3 -c 'import json,sys; print(",".join(str(r["number"]) for r in json.load(open(sys.argv[1]))))' "$TMP_ROOT/last.out")
+if [ "$machine_queue" = "42,41" ]; then
+  ok "gh-triage queue puts owner-filed #42 ahead of older unprefixed machine #41 and drops stranger #43"
+else
+  no "gh-triage queue puts owner-filed #42 ahead of older unprefixed machine #41 and drops stranger #43" "got: $machine_queue"
+fi
+export AWK_GH_ISSUE_LIST_JSON="$TMP_ROOT/triage-list.json"
 cp "$TMP_ROOT/triage-conf.orig" "$repo_triage/.agent-workflow.conf"
 
 sed 's/^OWNER_LOGIN=".*"$/OWNER_LOGIN=""/' "$TMP_ROOT/triage-conf.orig" > "$repo_triage/.agent-workflow.conf"
@@ -3245,6 +3950,128 @@ expect_exit 2 "gh-triage release skips when a ## [PLAN] already exists" \
   run_in "$repo_triage" "$TRIAGE" release 14
 assert_log_lacks "gh-triage release leaves issue unchanged when plan exists" "issue edit"
 unset AWK_GH_ISSUE_JSON
+
+printf '\n== .githooks/pre-commit and .githooks/pre-push (NUL-safe diff scan) ==\n'
+
+install_repo_hooks() {
+  _h_repo=$1
+  mkdir -p "$_h_repo/.githooks"
+  cp "$REPO_ROOT/.githooks/commit-msg" "$_h_repo/.githooks/commit-msg"
+  cp "$REPO_ROOT/.githooks/pre-commit" "$_h_repo/.githooks/pre-commit"
+  cp "$REPO_ROOT/.githooks/pre-push" "$_h_repo/.githooks/pre-push"
+  chmod +x "$_h_repo/.githooks/commit-msg" "$_h_repo/.githooks/pre-commit" "$_h_repo/.githooks/pre-push"
+}
+
+write_nul_blob() {
+  python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 9000 + b"\x00" + sys.argv[1].encode("utf-8") + b"\n")' "$2" > "$1"
+}
+
+repo_pc_nul=$(new_repo pre-commit-nul) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+install_repo_hooks "$repo_pc_nul"
+
+# a. Repro from deji/agent-evals#41: a.md has a local home path, b.md has NUL after byte 8000.
+printf '/%s/%s\n' 'Users' 'alice' > "$repo_pc_nul/a.md"
+write_nul_blob "$repo_pc_nul/b.md" ""
+run_in "$repo_pc_nul" git add a.md b.md
+expect_fail "pre-commit refuses staged local home path alongside file with NUL after byte 8000" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+assert_err_contains "pre-commit NUL repro reports local home path refusal" \
+  "pre-commit: detected potential secret, private key, token, or private local home path"
+run_in "$repo_pc_nul" git reset -q HEAD -- a.md b.md
+rm -f "$repo_pc_nul/a.md" "$repo_pc_nul/b.md"
+
+# b. Merge-conflict marker bypass (step 3) alongside NUL after byte 8000.
+printf '%s HEAD\n' '<<<<<<<' > "$repo_pc_nul/a.md"
+write_nul_blob "$repo_pc_nul/b.md" ""
+run_in "$repo_pc_nul" git add a.md b.md
+expect_fail "pre-commit refuses staged conflict marker alongside file with NUL after byte 8000" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+assert_err_contains "pre-commit NUL conflict test reports conflict marker refusal" \
+  "pre-commit: detected unresolved Git merge conflict markers"
+run_in "$repo_pc_nul" git reset -q HEAD -- a.md b.md
+rm -f "$repo_pc_nul/a.md" "$repo_pc_nul/b.md"
+
+# c. Non-synthetic email bypass (step 4b) alongside NUL after byte 8000.
+printf '%s@%s.%s\n' 'real' 'person' 'org' > "$repo_pc_nul/a.md"
+write_nul_blob "$repo_pc_nul/b.md" ""
+run_in "$repo_pc_nul" git add a.md b.md
+expect_fail "pre-commit refuses staged non-synthetic email alongside file with NUL after byte 8000" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+assert_err_contains "pre-commit NUL email test reports non-synthetic email refusal" \
+  "pre-commit: detected non-synthetic email address in staged changes:"
+run_in "$repo_pc_nul" git reset -q HEAD -- a.md b.md
+rm -f "$repo_pc_nul/a.md" "$repo_pc_nul/b.md"
+
+# d. Same-line payload after NUL byte past byte 8000.
+_nul_home=$(printf '/%s/%s' 'Users' 'alice')
+write_nul_blob "$repo_pc_nul/b.md" "$_nul_home"
+run_in "$repo_pc_nul" git add b.md
+expect_fail "pre-commit refuses local home path appearing after NUL byte on the same line" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+assert_err_contains "pre-commit same-line post-NUL test reports local home path refusal" \
+  "pre-commit: detected potential secret, private key, token, or private local home path"
+run_in "$repo_pc_nul" git reset -q HEAD -- b.md
+rm -f "$repo_pc_nul/b.md"
+
+# e. Benign control: NUL after byte 8000 + clean text, plus synthetic email followed by NUL + extra.
+python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 9000 + b"\x00clean text\nuser@example.test\x00extra\n")' > "$repo_pc_nul/b.md"
+run_in "$repo_pc_nul" git add b.md
+expect_ok "pre-commit accepts clean file with NUL after byte 8000 and synthetic email before NUL" \
+  run_in "$repo_pc_nul" sh .githooks/pre-commit
+run_in "$repo_pc_nul" git reset -q HEAD -- b.md
+rm -f "$repo_pc_nul/b.md"
+
+# f. pre-push bypass: commit 00-nul.md (9000 x + NUL) + z-leak.md (local home path) with --no-verify.
+#    00-nul.md sorts before z-leak.md so shells that truncate $(...) at NUL drop z-leak.md too.
+repo_pp_nul=$(new_repo pre-push-nul) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+install_repo_hooks "$repo_pp_nul"
+write_nul_blob "$repo_pp_nul/00-nul.md" ""
+printf '/%s/%s\n' 'Users' 'alice' > "$repo_pp_nul/z-leak.md"
+run_in "$repo_pp_nul" git add 00-nul.md z-leak.md
+run_in "$repo_pp_nul" git commit -q --no-verify -m "test: nul diff bypass" -m "Refs #6"
+pp_nul_oid=$(run_in "$repo_pp_nul" git rev-parse HEAD)
+pp_zero_oid="0000000000000000000000000000000000000000"
+printf 'refs/heads/main %s refs/heads/main %s\n' "$pp_nul_oid" "$pp_zero_oid" > "$TMP_ROOT/pp-nul-refs.txt"
+expect_fail "pre-push refuses committed local home path alongside file with NUL after byte 8000" \
+  run_in "$repo_pp_nul" sh -c 'sh .githooks/pre-push < "$1"' _ "$TMP_ROOT/pp-nul-refs.txt"
+assert_err_contains "pre-push NUL bypass test reports local home path refusal" \
+  "pre-push: detected potential secret, private key, token, or private local home path"
+
+# Same-line post-NUL payload in a committed diff also fails pre-push.
+repo_pp_nul_inline=$(new_repo pre-push-nul-inline) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+install_repo_hooks "$repo_pp_nul_inline"
+write_nul_blob "$repo_pp_nul_inline/b.md" "$_nul_home"
+run_in "$repo_pp_nul_inline" git add b.md
+run_in "$repo_pp_nul_inline" git commit -q --no-verify -m "test: inline nul bypass" -m "Refs #6"
+pp_inline_oid=$(run_in "$repo_pp_nul_inline" git rev-parse HEAD)
+printf 'refs/heads/main %s refs/heads/main %s\n' "$pp_inline_oid" "$pp_zero_oid" > "$TMP_ROOT/pp-inline-refs.txt"
+expect_fail "pre-push refuses committed local home path after NUL byte on the same line" \
+  run_in "$repo_pp_nul_inline" sh -c 'sh .githooks/pre-push < "$1"' _ "$TMP_ROOT/pp-inline-refs.txt"
+assert_err_contains "pre-push inline post-NUL test reports local home path refusal" \
+  "pre-push: detected potential secret, private key, token, or private local home path"
+
+# Clean commit with 9000 x + NUL + clean text and synthetic email before NUL passes pre-push.
+repo_pp_nul_clean=$(new_repo pre-push-nul-clean) || {
+  printf 'cannot create a fixture repository\n' >&2
+  exit 1
+}
+install_repo_hooks "$repo_pp_nul_clean"
+python3 -c 'import sys; sys.stdout.buffer.write(b"x" * 9000 + b"\x00clean text\nuser@example.test\x00extra\n")' > "$repo_pp_nul_clean/b.md"
+run_in "$repo_pp_nul_clean" git add b.md
+run_in "$repo_pp_nul_clean" git commit -q --no-verify -m "test: clean nul blob" -m "Refs #6"
+pp_clean_oid=$(run_in "$repo_pp_nul_clean" git rev-parse HEAD)
+printf 'refs/heads/main %s refs/heads/main %s\n' "$pp_clean_oid" "$pp_zero_oid" > "$TMP_ROOT/pp-clean-refs.txt"
+expect_ok "pre-push accepts clean commit with NUL after byte 8000 and synthetic email before NUL" \
+  run_in "$repo_pp_nul_clean" sh -c 'sh .githooks/pre-push < "$1"' _ "$TMP_ROOT/pp-clean-refs.txt"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then

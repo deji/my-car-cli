@@ -124,13 +124,67 @@ done <<STAGED
 $staged_list
 STAGED
 
+TMP_DIR=""
+cleanup_tmp() {
+  if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup_tmp EXIT
+trap 'cleanup_tmp; exit 1' INT TERM HUP
+
+if ! TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/awk-pre-commit.XXXXXX"); then
+  echo "pre-commit: unable to create temporary directory for diff scan." >&2
+  exit 1
+fi
+
+extract_added_lines() {
+  _diff_file=$1
+  _clean_file=$2
+  _added_file=$3
+  _scan_label=$4
+  if ! LC_ALL=C tr '\000' ' ' < "$_diff_file" > "$_clean_file"; then
+    echo "pre-commit: unable to sanitize staged diff for $_scan_label." >&2
+    exit 1
+  fi
+  if ! LC_ALL=C sed -n '/^+++/d; /^+/p' "$_clean_file" > "$_added_file"; then
+    echo "pre-commit: unable to extract staged additions for $_scan_label." >&2
+    exit 1
+  fi
+}
+
+has_added_pattern() {
+  _pattern=$1
+  _file=$2
+  _scan_label=$3
+  _rc=0
+  LC_ALL=C grep -Eq -e "$_pattern" "$_file" || _rc=$?
+  if [ "$_rc" -eq 0 ]; then
+    return 0
+  elif [ "$_rc" -eq 1 ]; then
+    return 1
+  else
+    echo "pre-commit: $_scan_label failed (grep exit $_rc)." >&2
+    exit 1
+  fi
+}
+
 # 3. Block unresolved Git merge conflict markers in all staged additions
 #    (including lines starting with ++).
-all_added_lines=$(git diff --cached -U0 | grep -v '^+++' | grep '^+' || true)
-if [ -n "$all_added_lines" ]; then
-  if printf '%s\n' "$all_added_lines" | grep -Eq '^\+(<{7} |={7}$|>{7} )'; then
-    echo "pre-commit: detected unresolved Git merge conflict markers in staged changes." >&2
-    exit 1
+tmp_all_diff="$TMP_DIR/all.diff"
+tmp_all_clean="$TMP_DIR/all.clean"
+tmp_all_added="$TMP_DIR/all.added"
+if ! git diff --cached -U0 > "$tmp_all_diff"; then
+  echo "pre-commit: unable to read staged diff for conflict-marker scan." >&2
+  exit 1
+fi
+if [ -s "$tmp_all_diff" ]; then
+  extract_added_lines "$tmp_all_diff" "$tmp_all_clean" "$tmp_all_added" "conflict-marker scan"
+  if [ -s "$tmp_all_added" ]; then
+    if has_added_pattern '^\+(<{7} |={7}$|>{7} )' "$tmp_all_added" "conflict-marker scan"; then
+      echo "pre-commit: detected unresolved Git merge conflict markers in staged changes." >&2
+      exit 1
+    fi
   fi
 fi
 
@@ -149,36 +203,57 @@ for spec in $extra_excludes; do
   set -- "$@" "$spec"
 done
 
-added_lines=$(git diff --cached -U0 -- "$@" | grep -v '^+++' | grep '^+' || true)
-if [ -n "$added_lines" ]; then
-  # 4a. PEM private keys, JWTs, API keys, GitHub/GitLab/Slack/AWS tokens, or
-  #     local home paths (/Users/... or /home/...).
-  if printf '%s\n' "$added_lines" | grep -Eq '(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9_-]{20,}|/Users/[a-zA-Z0-9][a-zA-Z0-9._-]*|/home/[a-zA-Z0-9][a-zA-Z0-9._-]*)'; then
-    echo "pre-commit: detected potential secret, private key, token, or private local home path (/Users/... or /home/...) in staged changes." >&2
-    exit 1
-  fi
+tmp_diff="$TMP_DIR/filtered.diff"
+tmp_clean="$TMP_DIR/filtered.clean"
+tmp_added="$TMP_DIR/filtered.added"
+tmp_stripped="$TMP_DIR/filtered.stripped"
+tmp_emails="$TMP_DIR/filtered.emails"
+if ! git diff --cached -U0 -- "$@" > "$tmp_diff"; then
+  echo "pre-commit: unable to read staged diff for secret/PII scan." >&2
+  exit 1
+fi
+if [ -s "$tmp_diff" ]; then
+  extract_added_lines "$tmp_diff" "$tmp_clean" "$tmp_added" "secret/PII scan"
+  if [ -s "$tmp_added" ]; then
+    # 4a. PEM private keys, JWTs, API keys, GitHub/GitLab/Slack/AWS tokens, or
+    #     local home paths (/Users/... or /home/...).
+    if has_added_pattern '(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9_-]{20,}|/Users/[a-zA-Z0-9][a-zA-Z0-9._-]*|/home/[a-zA-Z0-9][a-zA-Z0-9._-]*)' "$tmp_added" "secret/path scan"; then
+      echo "pre-commit: detected potential secret, private key, token, or private local home path (/Users/... or /home/...) in staged changes." >&2
+      exit 1
+    fi
 
-  # 4b. Non-synthetic email addresses (only exact @example.com/.org/.net/.test/
-  #     .invalid, *@bots.invalid, noreply@github.com, noreply@anthropic.com, and
-  #     *@users.noreply.github.com are permitted).
-  emails=$(printf '%s\n' "$added_lines" | sed 's/^+//' | grep -Eo '[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z][A-Za-z0-9.-]*\.[A-Za-z]{2,}' || true)
-  if [ -n "$emails" ]; then
-    for em in $emails; do
-      case "$em" in
-        this@*|return@*|continue@*|break@*|super@*)
-          continue
-          ;;
-      esac
-      lower_em=$(printf '%s' "$em" | tr '[:upper:]' '[:lower:]')
-      case "$lower_em" in
-        *@example.com|*@example.org|*@example.net|*@example.test|*@example.invalid|*@bots.invalid|noreply@github.com|noreply@anthropic.com|*@users.noreply.github.com|git@github.com|git@gitlab.com|git@bitbucket.org|git@codeberg.org|git@sr.ht)
-          ;;
-        *)
-          echo "pre-commit: detected non-synthetic email address in staged changes: $em" >&2
-          exit 1
-          ;;
-      esac
-    done
+    # 4b. Non-synthetic email addresses (only exact @example.com/.org/.net/.test/
+    #     .invalid, *@bots.invalid, noreply@github.com, noreply@anthropic.com, and
+    #     *@users.noreply.github.com are permitted).
+    if ! LC_ALL=C sed 's/^+//' "$tmp_added" > "$tmp_stripped"; then
+      echo "pre-commit: unable to prepare staged additions for email scan." >&2
+      exit 1
+    fi
+    rc=0
+    LC_ALL=C grep -Eo '[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z][A-Za-z0-9.-]*\.[A-Za-z]{2,}' "$tmp_stripped" > "$tmp_emails" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+      echo "pre-commit: email scan failed (grep exit $rc)." >&2
+      exit 1
+    fi
+    if [ "$rc" -eq 0 ] && [ -s "$tmp_emails" ]; then
+      while IFS= read -r em; do
+        [ -n "$em" ] || continue
+        case "$em" in
+          this@*|return@*|continue@*|break@*|super@*)
+            continue
+            ;;
+        esac
+        lower_em=$(printf '%s' "$em" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+        case "$lower_em" in
+          *@example.com|*@example.org|*@example.net|*@example.test|*@example.invalid|*@bots.invalid|noreply@github.com|noreply@anthropic.com|*@users.noreply.github.com|git@github.com|git@gitlab.com|git@bitbucket.org|git@codeberg.org|git@sr.ht)
+            ;;
+          *)
+            echo "pre-commit: detected non-synthetic email address in staged changes: $em" >&2
+            exit 1
+            ;;
+        esac
+      done < "$tmp_emails"
+    fi
   fi
 fi
 

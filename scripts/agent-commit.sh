@@ -20,7 +20,9 @@
 #                                             (default: OWNER_NAME from
 #                                             .agent-workflow.conf)
 #   AWK_CO_AUTHOR_EMAIL                       owner address; resolved through
-#                                             `gh api user` when unset
+#                                             `gh api users/<login>` when
+#                                             OWNER_LOGIN is set, or `gh api user`
+#                                             when unset
 #   AWK_EXPECTED_OWNER_LOGIN                  expected GitHub login (default:
 #                                             OWNER_LOGIN from
 #                                             .agent-workflow.conf)
@@ -75,6 +77,7 @@ Environment:
   GIT_COMMITTER_NAME / GIT_COMMITTER_EMAIL  optional different committer (pair)
   AWK_CO_AUTHOR_NAME                        owner display name
   AWK_CO_AUTHOR_EMAIL                       owner address; resolved through
+                                            `gh api users/<login>` or
                                             `gh api user` when unset
   AWK_EXPECTED_OWNER_LOGIN                  expected GitHub login
 
@@ -273,6 +276,54 @@ validate_bot_email "$committer_email" "committer"
 
 # --- owner co-author ------------------------------------------------------
 
+to_lower() {
+  printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz'
+}
+
+conf_agent_logins=$(conf_get AGENT_LOGINS "")
+
+is_machine_login() {
+  _ml_cand=$(to_lower "$1")
+  [ -n "$_ml_cand" ] || return 1
+  [ -n "$conf_agent_logins" ] || return 1
+  while IFS= read -r _ml_entry; do
+    [ -n "$_ml_entry" ] || continue
+    if [ "$_ml_cand" = "$_ml_entry" ]; then
+      return 0
+    fi
+  done <<EOF
+$(printf '%s\n' "$conf_agent_logins" | tr '[:space:]' '\n' | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+EOF
+  return 1
+}
+
+is_machine_email() {
+  _me_addr=$(to_lower "$1")
+  case "$_me_addr" in
+    *@users.noreply.github.com)
+      _me_local=${_me_addr%@users.noreply.github.com}
+      case "$_me_local" in
+        *+*)
+          _me_digits=${_me_local%%+*}
+          _me_login=${_me_local#*+}
+          case "$_me_digits" in
+            ''|*[!0-9]*) return 1 ;;
+          esac
+          ;;
+        *)
+          _me_login=$_me_local
+          ;;
+      esac
+      case "$_me_login" in
+        ''|*+*|*@*|*[[:space:]]*) return 1 ;;
+      esac
+      is_machine_login "$_me_login"
+      return $?
+      ;;
+  esac
+  return 1
+}
+
 conf_owner_name=$(conf_get OWNER_NAME "Repository Owner")
 conf_owner_login=$(conf_get OWNER_LOGIN "")
 
@@ -281,17 +332,44 @@ owner_email=${AWK_CO_AUTHOR_EMAIL:-}
 expected_login=${AWK_EXPECTED_OWNER_LOGIN:-$conf_owner_login}
 
 if [ -z "$owner_email" ]; then
-  gh_out=$(gh api user --jq '[.id, .login] | @tsv' 2>/dev/null) || die "cannot resolve the owner co-author: set AWK_CO_AUTHOR_EMAIL, or authenticate gh so 'gh api user' works"
-  gh_id=$(printf '%s\n' "$gh_out" | awk 'NR == 1 { print $1 }')
-  gh_login=$(printf '%s\n' "$gh_out" | awk 'NR == 1 { print $2 }')
-  case "$gh_id" in
-    ''|*[!0-9]*) die "gh api user did not return a numeric account id" ;;
-  esac
-  [ -n "$gh_login" ] || die "gh api user did not return a login"
-  if [ -n "$expected_login" ] && [ "$gh_login" != "$expected_login" ]; then
-    die "gh account '$gh_login' is not the expected owner '$expected_login'; refusing to attribute the commit"
+  if [ -n "$expected_login" ]; then
+    # A case pattern sees the whole value; grep would accept any one valid line.
+    case "$expected_login" in
+      -*|*-|*[!A-Za-z0-9-]*) die "expected owner login '$expected_login' is not a valid GitHub login" ;;
+    esac
+    if is_machine_login "$expected_login"; then
+      die "expected owner login '$expected_login' is a machine account (listed in AGENT_LOGINS); refusing to attribute the commit"
+    fi
+    gh_out=$(gh api "users/$expected_login" --jq '[.id, .login] | @tsv' 2>/dev/null) || die "cannot resolve the owner co-author: set AWK_CO_AUTHOR_EMAIL, or authenticate gh so 'gh api users/$expected_login' works"
+    gh_id=$(printf '%s\n' "$gh_out" | awk 'NR == 1 { print $1 }')
+    gh_login=$(printf '%s\n' "$gh_out" | awk 'NR == 1 { print $2 }')
+    case "$gh_id" in
+      ''|*[!0-9]*) die "gh api users/$expected_login did not return a numeric account id" ;;
+    esac
+    [ -n "$gh_login" ] || die "gh api users/$expected_login did not return a login"
+    if [ "$(to_lower "$gh_login")" != "$(to_lower "$expected_login")" ]; then
+      die "gh account '$gh_login' is not the expected owner '$expected_login'; refusing to attribute the commit"
+    fi
+    if is_machine_login "$gh_login"; then
+      die "gh account '$gh_login' is a machine account (listed in AGENT_LOGINS); refusing to attribute the commit"
+    fi
+  else
+    gh_out=$(gh api user --jq '[.id, .login] | @tsv' 2>/dev/null) || die "cannot resolve the owner co-author: set AWK_CO_AUTHOR_EMAIL, or authenticate gh so 'gh api user' works"
+    gh_id=$(printf '%s\n' "$gh_out" | awk 'NR == 1 { print $1 }')
+    gh_login=$(printf '%s\n' "$gh_out" | awk 'NR == 1 { print $2 }')
+    case "$gh_id" in
+      ''|*[!0-9]*) die "gh api user did not return a numeric account id" ;;
+    esac
+    [ -n "$gh_login" ] || die "gh api user did not return a login"
+    if is_machine_login "$gh_login"; then
+      die "gh account '$gh_login' is a machine account (listed in AGENT_LOGINS); set OWNER_LOGIN or AWK_CO_AUTHOR_EMAIL to attribute the human owner"
+    fi
   fi
   owner_email="${gh_id}+${gh_login}@users.noreply.github.com"
+fi
+
+if is_machine_email "$owner_email"; then
+  die "owner co-author email '$owner_email' is a machine identity (listed in AGENT_LOGINS); refusing to attribute the commit"
 fi
 
 validate_name "$owner_name" "owner co-author"

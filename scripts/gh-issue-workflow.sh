@@ -428,7 +428,7 @@ Usage:
   ./scripts/gh-issue-workflow.sh verify <issue-number>
   ./scripts/gh-issue-workflow.sh close <issue-number>
   ./scripts/gh-issue-workflow.sh overlaps [--exclude <issue-number>] <path>...
-  ./scripts/gh-issue-workflow.sh stats [--limit <n>] [--json]
+  ./scripts/gh-issue-workflow.sh stats [--repo <owner/name>] [--limit <n>] [--json]
 
 A [PLAN] comment must name Files, Order, Risks and Proof in markdown headings
 (levels 2-4, case-insensitive, extra words allowed) and pass the cold-reader
@@ -443,8 +443,11 @@ See docs/review-rubric.md.
 (median lead time from the first plan to close, review rounds, first-pass
 approval rate overall and per implementer model, lesson kinds and the
 shift-left share, and the count of 'No new lessons'). --limit defaults to 50;
---json prints machine-readable rows and summary. A gh failure exits 1 and
-prints no partial table.
+--repo <owner/name> reads another repository (passed to gh as -R); --json prints
+machine-readable rows and summary. Each --json row also carries
+implementer_effort, reviewer_model, self_review, chore, rounds_from_text,
+round1_verdict and review_unclear; a field with no evidence is null (false for self_review,
+chore and review_unclear). A gh failure exits 1 and prints no partial table.
 
 `overlaps` lists the open pull requests and issues that touch any of the given
 paths (a file path or a directory prefix), so a change to a shared file is
@@ -1648,6 +1651,7 @@ PY
   stats)
     STATS_LIMIT=50
     STATS_JSON=0
+    STATS_REPO=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --limit)
@@ -1662,12 +1666,28 @@ PY
           STATS_LIMIT="${1#*=}"
           shift
           ;;
+        --repo)
+          if [[ -z "${2:-}" ]]; then
+            echo "ERROR: --repo requires <owner/name>." >&2
+            exit 1
+          fi
+          STATS_REPO="$2"
+          shift 2
+          ;;
+        --repo=*)
+          STATS_REPO="${1#*=}"
+          if [[ -z "$STATS_REPO" ]]; then
+            echo "ERROR: --repo requires <owner/name>." >&2
+            exit 1
+          fi
+          shift
+          ;;
         --json)
           STATS_JSON=1
           shift
           ;;
         *)
-          echo "ERROR: Unexpected argument '$1'. Use: stats [--limit <n>] [--json]." >&2
+          echo "ERROR: Unexpected argument '$1'. Use: stats [--repo <owner/name>] [--limit <n>] [--json]." >&2
           exit 1
           ;;
       esac
@@ -1676,8 +1696,17 @@ PY
       echo "ERROR: --limit must be a positive integer (got: $STATS_LIMIT)." >&2
       exit 1
     fi
+    STATS_REPO_ARGS=()
+    if [[ -n "$STATS_REPO" ]]; then
+      if ! [[ "$STATS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+        echo "ERROR: --repo must be <owner/name> (got: $STATS_REPO)." >&2
+        exit 1
+      fi
+      STATS_REPO_ARGS=(-R "$STATS_REPO")
+    fi
     STATS_TMP="$(mktemp)"
-    if ! gh issue list --state closed --limit "$STATS_LIMIT" \
+    # Bash 3.2 with `set -u` rejects an empty "${array[@]}".
+    if ! gh issue list ${STATS_REPO_ARGS[@]+"${STATS_REPO_ARGS[@]}"} --state closed --limit "$STATS_LIMIT" \
       --json number,title,url,closedAt,comments > "$STATS_TMP"; then
       rm -f "$STATS_TMP"
       echo "ERROR: Cannot list closed issues from gh." >&2
@@ -1718,6 +1747,21 @@ VERDICT_LINE_RE = re.compile(
     r"^\s*Verdict\s*:\s*(APPROVED|CHANGES REQUESTED)\s*$", re.IGNORECASE
 )
 SHIFT_LEFT = frozenset({"script", "test", "lint", "hook", "ci"})
+EFFORT_RE = re.compile(r"(?i)\beffort:[ \t]*`?([A-Za-z]+)`?")
+EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh)$")
+CHORE_RE = re.compile(
+    r"(?i)(\b(upgrade|migrat\w*)\b.*\bagent-workflow-kit\b|\bkit (upgrade|rollout)\b)"
+)
+SELF_REVIEW_RE = re.compile(r"(?i)\bself[- ]review")
+# "Round N" in any case, or a capitalised "Pass N" (older reviews).
+ROUND_RE = re.compile(r"\b(?:(?i:round)|Pass)\s+(\d+)\b")
+ROUND_VERDICT_RE = re.compile(r"\b(APPROVED|CHANGES[ _]REQUESTED)\b")
+# A single [REVIEW] that summarises earlier rounds in prose, with no
+# "Round 1" marker, cannot say what the first review decided.
+LATER_ROUND_RE = re.compile(
+    r"(?i)\bre-?review|\b(?:first|earlier|previous) review\b|\bround[- ]1\b"
+    r"|\bafter (?:one|two|three|\d+) (?:rounds?|change requests?)\b"
+)
 
 
 def parse_time(value):
@@ -1772,6 +1816,43 @@ def contributor_model(body):
         return None
     model_match = CONTRIBUTOR_MODEL_RE.search(line)
     return normalise_model(model_match.group(1) if model_match else None)
+
+
+def contributor_effort(body):
+    # Lowercased effort from the contributor line: "effort: `high`", else a
+    # trailing -low/-medium/-high/-xhigh on the raw model id. Human: None.
+    match = CONTRIBUTOR_RE.search(body)
+    if not match:
+        return None
+    line = match.group(0)
+    plain = MARKDOWN_RE.sub("", line)
+    if re.search(r"(?i)Contributor:\s*human\b", plain):
+        return None
+    effort_match = EFFORT_RE.search(line)
+    if effort_match:
+        return effort_match.group(1).lower()
+    model_match = CONTRIBUTOR_MODEL_RE.search(line)
+    if model_match:
+        suffix = EFFORT_SUFFIX_RE.search(model_match.group(1).lower())
+        if suffix:
+            return suffix.group(1)
+    return None
+
+
+def round_one_verdict(body):
+    # The verdict between a "Round 1" marker and the next "Round N" marker
+    # (or the end of the body). None when there is no marker or no verdict.
+    markers = list(ROUND_RE.finditer(body))
+    for position, marker in enumerate(markers):
+        if int(marker.group(1)) != 1:
+            continue
+        if position + 1 < len(markers):
+            end = markers[position + 1].start()
+        else:
+            end = len(body)
+        verdict = ROUND_VERDICT_RE.search(body, marker.end(), end)
+        return verdict.group(1).replace("_", " ") if verdict else None
+    return None
 
 
 def latest_entry(entries):
@@ -1893,6 +1974,29 @@ for issue in data:
         [entry for entry in entries if entry["stage"] == "IMPLEMENTATION"]
     )
     implementer_model = contributor_model(impl_entry["body"]) if impl_entry else None
+    implementer_effort = contributor_effort(impl_entry["body"]) if impl_entry else None
+    reviewer_model = contributor_model(first_review["body"]) if first_review else None
+    self_review = (
+        implementer_model is not None and reviewer_model == implementer_model
+    ) or any(SELF_REVIEW_RE.search(entry["body"]) for entry in review_entries)
+    chore = bool(CHORE_RE.search(issue.get("title") or ""))
+    round_numbers = [
+        int(number)
+        for entry in review_entries
+        for number in ROUND_RE.findall(entry["body"])
+    ]
+    rounds_from_text = max(round_numbers) if round_numbers else None
+    round1_verdict = (
+        round_one_verdict(first_review["body"]) if first_review else None
+    )
+    # Unclear: no Round 1 verdict, and either no verdict at all or prose about
+    # later rounds. stats keeps first_pass_approved as before; consumers that
+    # must not guess skip these rows.
+    review_unclear = False
+    if first_review is not None and round1_verdict is None:
+        first_upper = first_review["body"].upper()
+        no_verdict = verdict is None and not ROUND_VERDICT_RE.search(first_upper)
+        review_unclear = bool(no_verdict or LATER_ROUND_RE.search(first_review["body"]))
 
     lesson_entry = latest_entry(
         [entry for entry in entries if entry["stage"] == "LESSONS"]
@@ -1924,6 +2028,13 @@ for issue in data:
             "review_rounds": review_rounds,
             "first_pass_approved": first_pass,
             "implementer_model": implementer_model,
+            "implementer_effort": implementer_effort,
+            "reviewer_model": reviewer_model,
+            "self_review": self_review,
+            "chore": chore,
+            "rounds_from_text": rounds_from_text,
+            "round1_verdict": round1_verdict,
+            "review_unclear": review_unclear,
             "lesson_kinds": lesson_kinds,
             "no_new_lessons": no_new_lessons,
             "_lesson_lines": lesson_lines,

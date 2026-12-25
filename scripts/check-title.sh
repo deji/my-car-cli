@@ -65,6 +65,7 @@ head_sha="${AWK_HEAD_SHA:-}"
 event_name="${GITHUB_EVENT_NAME:-}"
 event_path="${GITHUB_EVENT_PATH:-}"
 owner_display="${AWK_OWNER_DISPLAY:-}"
+agent_logins=$(conf_get AGENT_LOGINS "")
 
 if [ -z "$owner_display" ]; then
   owner_display=$(conf_get OWNER_DISPLAY "Deji")
@@ -209,9 +210,10 @@ AWK_CT_HEAD="$head_sha"
 AWK_CT_EVENT_NAME="$event_name"
 AWK_CT_EVENT_PATH="$event_path"
 AWK_CT_OWNER_DISPLAY="$owner_display"
+AWK_CT_AGENT_LOGINS="$agent_logins"
 export AWK_CT_MODE AWK_CT_TITLE AWK_CT_BODY AWK_CT_FORCE AWK_CT_BOT_COMMIT
 export AWK_CT_BASE AWK_CT_HEAD AWK_CT_EVENT_NAME AWK_CT_EVENT_PATH
-export AWK_CT_OWNER_DISPLAY
+export AWK_CT_OWNER_DISPLAY AWK_CT_AGENT_LOGINS
 
 python3 - <<'PY'
 import json
@@ -243,7 +245,7 @@ ISSUE_TITLE = re.compile(
 )
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 AUTOCLOSE_RE = re.compile(
-    r"(?i)(?:^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?[ \t]+(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+"
+    r"(?i)(?:^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)(?:[ \t]*:[ \t]*|[ \t]+)(?:(?:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+|GH-[0-9]+|https?://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/issues/[0-9]+)(?:[^A-Za-z0-9_]|$)"
 )
 
 
@@ -253,6 +255,9 @@ def env(name, default=""):
 
 
 owner_display = env("AWK_CT_OWNER_DISPLAY") or "Deji"
+AGENT_LOGINS = frozenset(
+    tok.lower() for tok in env("AWK_CT_AGENT_LOGINS").split() if tok.strip()
+)
 FOOTER = re.compile(
     # An untouched template placeholder ("Opened by <Agent>, ...") is not an
     # agent marker: a human may leave it in place by accident. A literal
@@ -288,24 +293,30 @@ def load_event(path, name):
         if not pr_base or not pr_head:
             print("check-title: pull_request event payload is missing base or head SHA", file=sys.stderr)
             sys.exit(1)
+        user = pr.get("user")
+        author_login = (user.get("login") if isinstance(user, dict) else "") or ""
         return {
             "mode": "pr",
             "title": pr.get("title") or "",
             "body": pr.get("body") or "",
             "base": pr_base,
             "head": pr_head,
+            "author": author_login.strip(),
         }
     if name == "issues":
         issue = event.get("issue")
         if not isinstance(issue, dict):
             print("check-title: issue object missing from event payload", file=sys.stderr)
             sys.exit(1)
+        user = issue.get("user")
+        author_login = (user.get("login") if isinstance(user, dict) else "") or ""
         return {
             "mode": "issue",
             "title": issue.get("title") or "",
             "body": issue.get("body") or "",
             "base": "",
             "head": "",
+            "author": author_login.strip(),
         }
     return None
 
@@ -321,6 +332,7 @@ event_name = env("AWK_CT_EVENT_NAME")
 event_path = env("AWK_CT_EVENT_PATH")
 
 event = None
+event_author = ""
 if not title:
     # CI supplies the title through the event payload; an explicit --title wins.
     if event_name in ("pull_request", "issues"):
@@ -333,6 +345,7 @@ if event is not None:
         body = event["body"]
     base = base or event["base"]
     head = head or event["head"]
+    event_author = event["author"]
 
 if not mode:
     sys.exit(0)
@@ -343,10 +356,31 @@ def has_autoclose(text):
     return bool(AUTOCLOSE_RE.search(cleaned))
 
 
+def is_machine_login(login):
+    return bool(login) and login.strip().lower() in AGENT_LOGINS
+
+
+def is_machine_email(email):
+    addr = (email or "").strip().lower()
+    suffix = "@users.noreply.github.com"
+    if not addr.endswith(suffix):
+        return False
+    local = addr[: -len(suffix)]
+    if "+" in local:
+        digits, _sep, login = local.partition("+")
+        if not re.fullmatch(r"[0-9]+", digits):
+            return False
+    else:
+        login = local
+    if not login or "+" in login or "@" in login or any(ch.isspace() for ch in login):
+        return False
+    return login in AGENT_LOGINS
+
+
 def is_bot_shaped(name, email):
     name = (name or "").lower()
     email = (email or "").lower()
-    if email.endswith("@bots.invalid") or "[bot]" in email:
+    if email.endswith("@bots.invalid") or "[bot]" in email or is_machine_email(email):
         return True
     return "[bot]" in name or "(bot)" in name
 
@@ -455,6 +489,7 @@ active = (
     or bool(FOOTER.search(body))
     or title_looks_agent(title)
     or has_bot_range
+    or is_machine_login(event_author)
 )
 
 if not active:

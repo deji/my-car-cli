@@ -51,6 +51,7 @@ PLAN_SECTIONS: tuple[str, ...] = (
 
 AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
+AGENT_PREFIX_RE = re.compile(r"^\[[^\]\s][^\]]*\]\s")
 VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "default"})
 PLAN_HEADER_RE = re.compile(r"^## \[PLAN\][ \t]*$")
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -229,6 +230,17 @@ def in_triage_queue(
     return True
 
 
+def has_agent_prefix(title: object) -> bool:
+    return bool(AGENT_PREFIX_RE.match(" ".join(str(title or "").split())))
+
+
+def is_agent_filed(issue: dict, agent_logins: frozenset[str]) -> bool:
+    if has_agent_prefix(issue.get("title")):
+        return True
+    login = entry_author_login(issue).lower()
+    return bool(login) and login in agent_logins
+
+
 def select_queue(
     issues: list[dict],
     *,
@@ -236,6 +248,7 @@ def select_queue(
     now_ts: float,
     min_age_minutes: int,
     trusted_logins: frozenset[str],
+    agent_logins: frozenset[str] = frozenset(),
 ) -> list[dict]:
     eligible = [
         issue
@@ -250,6 +263,7 @@ def select_queue(
     eligible.sort(
         key=lambda issue: (
             0 if "priority" in label_names(issue) else 1,
+            1 if is_agent_filed(issue, agent_logins) else 0,
             parse_time(issue.get("createdAt")) or 0.0,
             int(issue.get("number") or 0),
         )
@@ -326,11 +340,20 @@ def resolve_owner_login(conf: dict[str, str]) -> str:
     return login
 
 
+def agent_logins_from_conf(conf: dict[str, str]) -> frozenset[str]:
+    return frozenset(
+        login.strip().lower()
+        for login in str(conf.get("AGENT_LOGINS") or "").split()
+        if login.strip()
+    )
+
+
 def resolve_trusted_logins(conf: dict[str, str]) -> frozenset[str]:
     logins = {resolve_owner_login(conf).lower()}
     for login in str(conf.get("TRIAGE_TRUSTED_AUTHORS") or "").split():
         if login.strip():
             logins.add(login.strip().lower())
+    logins.update(agent_logins_from_conf(conf))
     return frozenset(logins)
 
 
@@ -564,6 +587,7 @@ def cmd_queue(limit_override: int | None) -> int:
             raise ValueError("--limit must be >= 1")
         min_age = conf_int(conf, "TRIAGE_MIN_AGE_MINUTES", DEFAULT_MIN_AGE_MINUTES, minimum=0)
         trusted_logins = resolve_trusted_logins(conf)
+        agent_logins = agent_logins_from_conf(conf)
     except (ValueError, TrustError) as exc:
         sys.stderr.write(f"[FAIL] {exc}\n")
         return 1
@@ -592,6 +616,7 @@ def cmd_queue(limit_override: int | None) -> int:
         now_ts=now_ts,
         min_age_minutes=min_age,
         trusted_logins=trusted_logins,
+        agent_logins=agent_logins,
     )
     rows = queue_rows(selected)
     json.dump(rows, sys.stdout, indent=2)
@@ -917,6 +942,7 @@ def cmd_parked(repos_file: Path | None, as_json: bool) -> int:
         for login in (
             [str(conf.get("OWNER_LOGIN") or "")]
             + str(conf.get("TRIAGE_TRUSTED_AUTHORS") or "").split()
+            + str(conf.get("AGENT_LOGINS") or "").split()
         )
         if login.strip()
     }
@@ -994,7 +1020,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = UsageArgumentParser(description="Scheduled issue triage helpers")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    queue = sub.add_parser("queue", help="List queued issues, priority first then oldest")
+    queue = sub.add_parser("queue", help="List queued issues, priority then owner-filed then oldest")
     queue.add_argument("--limit", type=int, default=None)
 
     claim = sub.add_parser("claim", help="Claim an eligible issue with triaging")
