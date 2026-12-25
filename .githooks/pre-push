@@ -82,6 +82,22 @@ for spec in $extra_excludes; do
   PUSH_EXCLUDES="$PUSH_EXCLUDES $spec"
 done
 
+has_added_pattern() {
+  _pattern=$1
+  _file=$2
+  _scan_label=$3
+  _rc=0
+  LC_ALL=C grep -Eq -e "$_pattern" "$_file" || _rc=$?
+  if [ "$_rc" -eq 0 ]; then
+    return 0
+  elif [ "$_rc" -eq 1 ]; then
+    return 1
+  else
+    echo "pre-push: $_scan_label failed (grep exit $_rc)." >&2
+    exit 1
+  fi
+}
+
 check_range() {
   range_label="$*"
   # Fail closed: a range git cannot list must refuse the push, never become an
@@ -139,40 +155,66 @@ COMMITS
 
   # 2. Scan commit diffs in range for conflict markers, secrets, private keys,
   #    tokens, personal paths, and real emails.
-  if ! range_log=$(git log -p -c -U0 "$@" -- $PUSH_EXCLUDES); then
+  tmp_diff="$TMP_DIR/range.diff"
+  tmp_clean="$TMP_DIR/range.clean"
+  tmp_added="$TMP_DIR/range.added"
+  tmp_stripped="$TMP_DIR/range.stripped"
+  tmp_emails="$TMP_DIR/range.emails"
+
+  if ! git log -p -c -U0 "$@" -- $PUSH_EXCLUDES > "$tmp_diff"; then
     echo "pre-push: cannot read the diffs being pushed ($range_label)." >&2
     exit 1
   fi
-  diff_lines=$(printf '%s\n' "$range_log" | grep -v '^+++' | grep '^+' || true)
-  if [ -n "$diff_lines" ]; then
-    if printf '%s\n' "$diff_lines" | grep -Eq '^\+(<{7} |={7}$|>{7} )'; then
-      echo "pre-push: detected unresolved Git merge conflict markers in commits ($range_label)." >&2
+  if [ -s "$tmp_diff" ]; then
+    if ! LC_ALL=C tr '\000' ' ' < "$tmp_diff" > "$tmp_clean"; then
+      echo "pre-push: cannot sanitize the diffs being pushed ($range_label)." >&2
       exit 1
     fi
-    if printf '%s\n' "$diff_lines" | grep -Eq '(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9_-]{20,}|/Users/[a-zA-Z0-9][a-zA-Z0-9._-]*|/home/[a-zA-Z0-9][a-zA-Z0-9._-]*)'; then
-      echo "pre-push: detected potential secret, private key, token, or private local home path in commits ($range_label)." >&2
+    if ! LC_ALL=C sed -n '/^+++/d; /^+/p' "$tmp_clean" > "$tmp_added"; then
+      echo "pre-push: cannot extract diff additions being pushed ($range_label)." >&2
       exit 1
     fi
-    emails=$(printf '%s\n' "$diff_lines" | sed 's/^+//' | grep -Eo '[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z][A-Za-z0-9.-]*\.[A-Za-z]{2,}' || true)
-    if [ -n "$emails" ]; then
-      for em in $emails; do
-        case "$em" in
-          this@*|return@*|continue@*|break@*|super@*)
-            continue
-            ;;
-        esac
-        lower_em=$(printf '%s' "$em" | tr '[:upper:]' '[:lower:]')
-        case "$lower_em" in
-          *@example.com|*@example.org|*@example.net|*@example.test|*@example.invalid|*@bots.invalid|noreply@github.com|noreply@anthropic.com|*@users.noreply.github.com|git@github.com|git@gitlab.com|git@bitbucket.org|git@codeberg.org|git@sr.ht)
-            ;;
-          *)
-            echo "pre-push: detected non-synthetic email address in commits ($range_label): $em" >&2
-            exit 1
-            ;;
-        esac
-      done
+    if [ -s "$tmp_added" ]; then
+      if has_added_pattern '^\+(<{7} |={7}$|>{7} )' "$tmp_added" "conflict-marker scan ($range_label)"; then
+        echo "pre-push: detected unresolved Git merge conflict markers in commits ($range_label)." >&2
+        exit 1
+      fi
+      if has_added_pattern '(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|xai-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{30,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9_-]{20,}|/Users/[a-zA-Z0-9][a-zA-Z0-9._-]*|/home/[a-zA-Z0-9][a-zA-Z0-9._-]*)' "$tmp_added" "secret/path scan ($range_label)"; then
+        echo "pre-push: detected potential secret, private key, token, or private local home path in commits ($range_label)." >&2
+        exit 1
+      fi
+      if ! LC_ALL=C sed 's/^+//' "$tmp_added" > "$tmp_stripped"; then
+        echo "pre-push: cannot prepare diff additions for email scan ($range_label)." >&2
+        exit 1
+      fi
+      rc=0
+      LC_ALL=C grep -Eo '[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z][A-Za-z0-9.-]*\.[A-Za-z]{2,}' "$tmp_stripped" > "$tmp_emails" || rc=$?
+      if [ "$rc" -gt 1 ]; then
+        echo "pre-push: email scan failed (grep exit $rc) ($range_label)." >&2
+        exit 1
+      fi
+      if [ "$rc" -eq 0 ] && [ -s "$tmp_emails" ]; then
+        while IFS= read -r em; do
+          [ -n "$em" ] || continue
+          case "$em" in
+            this@*|return@*|continue@*|break@*|super@*)
+              continue
+              ;;
+          esac
+          lower_em=$(printf '%s' "$em" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+          case "$lower_em" in
+            *@example.com|*@example.org|*@example.net|*@example.test|*@example.invalid|*@bots.invalid|noreply@github.com|noreply@anthropic.com|*@users.noreply.github.com|git@github.com|git@gitlab.com|git@bitbucket.org|git@codeberg.org|git@sr.ht)
+              ;;
+            *)
+              echo "pre-push: detected non-synthetic email address in commits ($range_label): $em" >&2
+              exit 1
+              ;;
+          esac
+        done < "$tmp_emails"
+      fi
     fi
   fi
+  rm -f "$tmp_diff" "$tmp_clean" "$tmp_added" "$tmp_stripped" "$tmp_emails"
 
   # 3. Scan commit messages in range. Issue refs and attribution are audit
   #    checks on the message itself, not gates for an existing commit.
@@ -195,7 +237,7 @@ COMMITS
 # Audit a new ref: every commit reachable from it that the destination is not
 # already known to hold. Only the remote-tracking refs of a remote that fetches
 # from the URL being pushed to ($2) say what the destination holds; a commit on
-# any other remote is unpublished there (deji/agent-skills#31). A remote whose
+# any other remote is unpublished there. A remote whose
 # name prefixes another's ("<r>/...") is skipped, since --remotes=<r> would also
 # match that other remote's refs. With no match the whole history is audited.
 check_unpublished() {
@@ -232,7 +274,7 @@ REMOTES
 # Scan every tag object a pushed ref points through: the header, tagger and
 # message go through the same commit-msg checks as commit messages. check_range
 # reads only commits, so a tag on an already-published commit would otherwise
-# publish its text unscanned (deji/agent-skills#59). A tag of a tag is scanned
+# publish its text unscanned. A tag of a tag is scanned
 # at every level; a missing object ends the walk and check_range refuses it.
 check_tag_objects() {
   tag_ref=$1
@@ -261,13 +303,21 @@ check_tag_objects() {
 }
 
 echo "==> [pre-push] Inspecting pushed refs and running repository hygiene suite..."
-# Keep git's ref lines so the repo-owned checks can replay them.
-TMP_REFS=$(mktemp "${TMPDIR:-/tmp}/awk-pre-push-refs.XXXXXX")
-cleanup_tmp_refs() {
-  rm -f "$TMP_REFS"
+# Keep git's ref lines and range-scan scratch files under one temp dir.
+TMP_DIR=""
+cleanup_tmp() {
+  if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
 }
-trap cleanup_tmp_refs EXIT
-trap 'cleanup_tmp_refs; exit 1' INT TERM HUP
+trap cleanup_tmp EXIT
+trap 'cleanup_tmp; exit 1' INT TERM HUP
+if ! TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/awk-pre-push.XXXXXX"); then
+  echo "pre-push: unable to create temporary directory." >&2
+  exit 1
+fi
+TMP_REFS="$TMP_DIR/refs"
+: > "$TMP_REFS"
 if [ ! -t 0 ]; then
   cat > "$TMP_REFS"
 fi
@@ -282,8 +332,8 @@ while read -r local_ref local_oid remote_ref remote_oid; do
     continue
   fi
   # A ref must point at a commit (or a tag that peels to one): git rev-list
-  # lists nothing for a blob or tree, so it would pass every check unscanned
-  # (deji/agent-skills#32). A missing object falls through to check_range,
+  # lists nothing for a blob or tree, so it would pass every check unscanned.
+  # A missing object falls through to check_range,
   # which refuses what it cannot list.
   if git cat-file -e "$local_oid" 2>/dev/null &&
     ! git cat-file -e "${local_oid}^{commit}" 2>/dev/null; then

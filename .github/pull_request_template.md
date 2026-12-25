@@ -28,8 +28,11 @@ Paste the tail of each command:
 - `uv run pytest`
 - `./scripts/test-workflow.sh`
 
-<!-- Required by CI: scripts/check-title.sh validates agent PR titles, and the
-`Opened by ...` footer below is how it recognises an agent-opened PR. -->
+<!-- Required by CI: scripts/check-title.sh validates agent PR titles and ignores
+an untouched literal `<Agent>` placeholder (so human PRs using the template aren't
+misclassified). Agents must replace `<Agent>` with their own name;
+check-title.sh also recognises agent PRs via agent-prefixed titles or bot
+commits. -->
 
 ---
 
