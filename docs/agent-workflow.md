@@ -95,9 +95,13 @@ model different from the latest `[IMPLEMENTATION]` contributor's (either side
 
 ### Factory stats
 
-`./scripts/gh-issue-workflow.sh stats [--limit <n>] [--json]` is read-only over
-the 50 most recently closed issues with a `[PLAN]`; any `gh` failure exits 1 and
-prints no partial table.
+`./scripts/gh-issue-workflow.sh stats [--repo <owner/name>] [--limit <n>] [--json]` is read-only over
+the 50 most recently closed issues with a `[PLAN]`; `--repo` reads another
+repository (passed to gh as `-R`). Each `--json` row also carries
+`implementer_effort`, `reviewer_model`, `self_review`, `chore`,
+`rounds_from_text`, `round1_verdict` and `review_unclear`; a field with no evidence is `null`
+(`false` for `self_review`, `chore` and `review_unclear`). Any `gh` failure exits 1 and prints no
+partial table.
 
 `overlaps` prints one line per open pull request or issue that touches a path
 (an exact file or a directory prefix), exits 2 when it found any, and exits 1 on
@@ -149,9 +153,14 @@ Agents commit through `scripts/agent-commit.sh`:
 
 It requires a `.invalid` bot identity (never a GitHub noreply address), appends
 `Co-authored-by: <owner> <id+login@users.noreply.github.com>` (resolved through
-`gh api user`, or `AWK_CO_AUTHOR_EMAIL`), unsets the skip variables, and
-validates the composed message with `.githooks/commit-msg` before committing
-through `git -c core.hooksPath=<repo>/.githooks commit`.
+`gh api users/<login>` when `OWNER_LOGIN` is set, `gh api user` otherwise, or
+`AWK_CO_AUTHOR_EMAIL`), unsets the skip variables, and validates the composed
+message with `.githooks/commit-msg` before committing through
+`git -c core.hooksPath=<repo>/.githooks commit`. Logins listed in
+`AGENT_LOGINS` are treated as machine bot identities: they are refused as owner
+co-authors, refused on direct non-merge commits, make PRs/issues
+agent-authored in `scripts/check-title.sh`, and are trusted as issue authors
+in `scripts/gh-triage.py` (sorting as agent-filed rather than owner-filed).
 
 `.githooks/commit-msg` enforces no secrets, PII, or local home paths; a
 `Refs #<n>` line once `origin` exists (or with `AWK_REQUIRE_ISSUE_REF=1`); no
@@ -177,7 +186,8 @@ Titles and pull requests:
   (even on human PRs) while leaving human titles untouched.
 - PRs use `.github/pull_request_template.md`: a `Refs #N` plan line, a
   `Models: plan: … · build: … · review: …` line, the verification output block,
-  and the `Opened by <Agent>, <owner>'s build agent.` footer the title check
-  detects.
+  and the `Opened by <Agent>, <owner>'s build agent.` footer — agents replace
+  `<Agent>` with their own name (since `scripts/check-title.sh` ignores an
+  untouched literal `<Agent>` placeholder).
 - `./scripts/test-workflow.sh` is the offline gate for all of the above (stub
   `gh`, no network) and belongs in the repository's own verification command.

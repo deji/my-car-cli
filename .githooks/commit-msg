@@ -193,7 +193,7 @@ fi
 # "Fixes #12" would close an issue nobody validated.
 # --------------------------------------------------------------------------
 
-if grep -Eqi '(^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved):?[[:space:]]+([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+' "$message_file"; then
+if grep -Eqi '(^|[^A-Za-z0-9_])(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)([[:space:]]*:[[:space:]]*|[[:space:]]+)(([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+|GH-[0-9]+|https?://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/issues/[0-9]+)([^A-Za-z0-9_]|$)' "$message_file"; then
   fail "GitHub auto-closing keyword on an issue number: use 'Refs #<number>' instead, so the issue is closed with ./scripts/gh-issue-workflow.sh close <number> after verification"
 fi
 
@@ -241,7 +241,50 @@ fi
 # `.invalid` TLD and the message carries a non-bot Co-authored-by trailer.
 # --------------------------------------------------------------------------
 
-is_bot_shaped() {
+is_machine_login() {
+  _ml_cand=$(printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+  [ -n "$_ml_cand" ] || return 1
+  _ml_logins=$(conf_get AGENT_LOGINS "")
+  [ -n "$_ml_logins" ] || return 1
+  while IFS= read -r _ml_entry; do
+    [ -n "$_ml_entry" ] || continue
+    if [ "$_ml_cand" = "$_ml_entry" ]; then
+      return 0
+    fi
+  done <<EOF
+$(printf '%s\n' "$_ml_logins" | tr '[:space:]' '\n' | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+EOF
+  return 1
+}
+
+is_machine_email() {
+  _me_addr=$(printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+  case "$_me_addr" in
+    *@users.noreply.github.com)
+      _me_local=${_me_addr%@users.noreply.github.com}
+      case "$_me_local" in
+        *+*)
+          _me_digits=${_me_local%%+*}
+          _me_login=${_me_local#*+}
+          case "$_me_digits" in
+            ''|*[!0-9]*) return 1 ;;
+          esac
+          ;;
+        *)
+          _me_login=$_me_local
+          ;;
+      esac
+      case "$_me_login" in
+        ''|*+*|*@*|*[[:space:]]*) return 1 ;;
+      esac
+      is_machine_login "$_me_login"
+      return $?
+      ;;
+  esac
+  return 1
+}
+
+is_non_machine_bot_shaped() {
   _bot_name=$(printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
   _bot_email=$(printf '%s' "$2" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
 
@@ -255,6 +298,12 @@ is_bot_shaped() {
   case "$_bot_name" in
     *'[bot]'*|*'(bot)'*) return 0 ;;
   esac
+  return 1
+}
+
+is_bot_shaped() {
+  is_non_machine_bot_shaped "$1" "$2" && return 0
+  is_machine_email "$2" && return 0
   return 1
 }
 
@@ -277,15 +326,30 @@ if [ "$skip_attribution" != "1" ]; then
 
   author_is_bot=0
   committer_is_bot=0
-  if is_bot_shaped "$author_name" "$author_email"; then author_is_bot=1; fi
-  if is_bot_shaped "$committer_name" "$committer_email"; then committer_is_bot=1; fi
+  # A genuine merge commit by a machine identity is exempt from attribution;
+  # @bots.invalid merge commits keep the existing check.
+  if [ "$is_merge_commit" -eq 1 ]; then
+    if is_non_machine_bot_shaped "$author_name" "$author_email"; then author_is_bot=1; fi
+    if is_non_machine_bot_shaped "$committer_name" "$committer_email"; then committer_is_bot=1; fi
+  else
+    if is_bot_shaped "$author_name" "$author_email"; then author_is_bot=1; fi
+    if is_bot_shaped "$committer_name" "$committer_email"; then committer_is_bot=1; fi
+  fi
 
   if [ "$author_is_bot" -eq 1 ] || [ "$committer_is_bot" -eq 1 ]; then
-    if [ "$author_is_bot" -eq 1 ] && ! email_is_reserved "$author_email"; then
-      fail "bot author email '$author_email' must live in the reserved .invalid TLD (for example <agent>@bots.invalid)"
+    if [ "$author_is_bot" -eq 1 ]; then
+      if is_machine_email "$author_email"; then
+        fail "bot author email '$author_email' is a machine account (listed in AGENT_LOGINS); commit through scripts/agent-commit.sh with an <agent>@bots.invalid identity"
+      elif ! email_is_reserved "$author_email"; then
+        fail "bot author email '$author_email' must live in the reserved .invalid TLD (for example <agent>@bots.invalid)"
+      fi
     fi
-    if [ "$committer_is_bot" -eq 1 ] && ! email_is_reserved "$committer_email"; then
-      fail "bot committer email '$committer_email' must live in the reserved .invalid TLD (for example <agent>@bots.invalid)"
+    if [ "$committer_is_bot" -eq 1 ]; then
+      if is_machine_email "$committer_email"; then
+        fail "bot committer email '$committer_email' is a machine account (listed in AGENT_LOGINS); commit through scripts/agent-commit.sh with an <agent>@bots.invalid identity"
+      elif ! email_is_reserved "$committer_email"; then
+        fail "bot committer email '$committer_email' must live in the reserved .invalid TLD (for example <agent>@bots.invalid)"
+      fi
     fi
 
     trailer_text=$(git stripspace --strip-comments < "$message_file" 2>/dev/null | git interpret-trailers --parse 2>/dev/null || true)
